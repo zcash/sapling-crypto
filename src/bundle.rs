@@ -68,7 +68,7 @@ impl Authorization for EffectsOnly {
 ///     )
 /// }
 /// ```
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Authorized {
     // TODO: Make this private.
     pub binding_sig: redjubjub::Signature<Binding>,
