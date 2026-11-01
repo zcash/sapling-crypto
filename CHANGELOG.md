@@ -39,6 +39,9 @@ and this library adheres to Rust's notion of
 - `sapling_crypto::zip32::DiversifiableFullViewingKey::decrypt_diversifier` now
   returns `Some((j, Scope::Internal))` for internal (change) addresses. It
   previously returned `None` for every internal address.
+- `sapling_crypto::zip32::ExtendedSpendingKey::derive_child` now returns `None`
+  for a key at depth 255, instead of panicking (in debug builds) or wrapping the
+  child's depth around to 0 (in release builds).
 
 ## [0.9.0] - 2026-09-30
 
