@@ -154,6 +154,10 @@ impl Node {
     ///
     /// Consumes the input iterator once and returns one digest per pair, preserving order.
     /// An empty iterator returns an empty vector.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `pairs` is not empty and `level` is 63 or greater.
     pub fn combine_batch<'a>(
         level: Level,
         pairs: impl IntoIterator<Item = (&'a Self, &'a Self)>,
@@ -186,10 +190,21 @@ impl Hashable for Node {
         Node(hash.to_affine().get_u())
     }
 
-    /// Hashes pairs with [`Node::combine_batch`], splitting wide batches under `multicore`.
+    /// Hashes pairs with [`Node::combine_batch`].
     ///
-    /// Wide batches use the current rayon pool, initializing the global pool if called
-    /// outside a rayon worker. Batches with fewer than 64 pairs do not access rayon.
+    /// With `multicore` (enabled by default), wide batches use the current rayon pool,
+    /// initializing the global pool if called outside a rayon worker. Batches with fewer
+    /// than 64 pairs do not access rayon. Without that feature, all batches are serial.
+    ///
+    /// With `multicore`, a caller that runs on a rayon worker thread must not
+    /// hold a lock that another task of the same pool can take. The worker can run such a
+    /// task while it waits for a wide batch, and that task would wait for the lock forever.
+    ///
+    /// # Panics
+    ///
+    /// - Panics if `pairs` is not empty and `level` is 63 or greater.
+    /// - With `multicore`, panics if a wide batch initializes the global rayon
+    ///   pool and rayon cannot build it, for example because the process cannot start threads.
     fn combine_pairs<'a, I>(level: Level, pairs: I) -> Vec<Self>
     where
         Self: 'a,
@@ -218,13 +233,10 @@ impl Hashable for Node {
                 .len()
                 .div_ceil(threads)
                 .clamp(MIN_PAIRS_PER_TASK, MAX_PAIRS_PER_TASK);
-            if pairs.len() > per_task {
-                return pairs
-                    .par_chunks(per_task)
-                    .flat_map_iter(|pairs| Self::combine_batch(level, pairs.iter().copied()))
-                    .collect();
-            }
-            Self::combine_batch(level, pairs)
+            pairs
+                .par_chunks(per_task)
+                .flat_map_iter(|pairs| Self::combine_batch(level, pairs.iter().copied()))
+                .collect()
         }
         #[cfg(not(feature = "multicore"))]
         {
