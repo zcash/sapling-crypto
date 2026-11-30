@@ -1,14 +1,16 @@
-//! Compare precomputation off/on at the same commit, with the same thread count:
+//! Compare revisions using the same benchmark source, features and thread count:
 //!
 //! ```sh
-//! RAYON_NUM_THREADS=1 cargo bench --locked --bench pedersen_hash -- --save-baseline off
-//! RAYON_NUM_THREADS=1 cargo bench --locked --bench pedersen_hash --features runtime-precomputation -- --baseline off
+//! RAYON_NUM_THREADS=1 cargo bench --locked --bench pedersen_hash -- --save-baseline before
+//! # Run at the candidate revision, reusing the Criterion output directory:
+//! RAYON_NUM_THREADS=1 cargo bench --locked --bench pedersen_hash -- --baseline before
 //! ```
 //!
-//! Record the CPU, Rust version, features and thread count with results. Parallel
+//! Record the CPU, Rust version, revisions, features and thread count with results. Parallel
 //! benchmark IDs include the current pool size; scalar and serial-batch IDs are stable.
-//! Criterion measures steady-state hashing after initialization. For first-call cost,
-//! run the `merkle_hash_timing` example in a fresh process with each feature configuration.
+//! Parallel tree updates use `multicore`, which is enabled by default.
+//! Criterion measures steady-state hashing after initialization. For first-call and
+//! mixed-workload costs, run the `merkle_hash_timing` example in fresh processes.
 
 use std::hint::black_box;
 

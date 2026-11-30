@@ -6,14 +6,7 @@ use subtle::CtOption;
 use alloc::vec::Vec;
 use core::fmt;
 
-use super::note::ExtractedNoteCommitment;
-#[cfg(feature = "runtime-precomputation")]
-use super::pedersen_hash::windowed;
-#[cfg(not(feature = "runtime-precomputation"))]
-use {
-    super::pedersen_hash::{pedersen_hash, Personalization},
-    bitvec::{order::Lsb0, view::AsBits},
-};
+use super::{note::ExtractedNoteCommitment, pedersen_hash::windowed};
 
 pub const NOTE_COMMITMENT_TREE_DEPTH: u8 = 32;
 pub type CommitmentTree =
@@ -46,22 +39,7 @@ pub fn merkle_hash(depth: usize, lhs: &[u8; 32], rhs: &[u8; 32]) -> [u8; 32] {
 
 /// MerkleCRH^Sapling over each child's low 255 bits, still projective (callers normalize)
 fn merkle_hash_point(depth: usize, lhs: &[u8; 32], rhs: &[u8; 32]) -> jubjub::ExtendedPoint {
-    #[cfg(feature = "runtime-precomputation")]
-    {
-        windowed::merkle_hash(depth, lhs, rhs)
-    }
-    #[cfg(not(feature = "runtime-precomputation"))]
-    {
-        fn bits(child: &[u8; 32]) -> impl Iterator<Item = bool> + '_ {
-            let child = child.as_bits::<Lsb0>();
-            (0..bls12_381::Scalar::NUM_BITS as usize).map(move |i| child[i])
-        }
-        pedersen_hash(
-            Personalization::MerkleTree(depth),
-            bits(lhs).chain(bits(rhs)),
-        )
-        .into()
-    }
+    windowed::merkle_hash(depth, lhs, rhs)
 }
 
 /// The root of a Sapling commitment tree.
@@ -308,7 +286,7 @@ mod tests {
 
     #[test]
     fn public_merkle_hash_matches_reference_for_arbitrary_child_bytes() {
-        use crate::pedersen_hash::{pedersen_hash, Personalization};
+        use crate::pedersen_hash::{reference::pedersen_hash, Personalization};
         use group::Curve;
 
         let mut high_bit = [0; 32];

@@ -3,15 +3,12 @@
 #[cfg(test)]
 pub(crate) mod test_vectors;
 
-#[cfg(feature = "runtime-precomputation")]
 pub(crate) mod windowed;
 
-use alloc::vec::Vec;
-use core::ops::{AddAssign, Neg};
-use ff::PrimeField;
-use group::Group;
+#[cfg(test)]
+pub(crate) mod reference;
 
-use super::constants::{PEDERSEN_HASH_CHUNKS_PER_GENERATOR, PEDERSEN_HASH_EXP_WINDOW_SIZE};
+use alloc::vec::Vec;
 
 #[derive(Copy, Clone)]
 pub enum Personalization {
@@ -32,94 +29,22 @@ impl Personalization {
     }
 }
 
+/// Computes the Sapling Pedersen hash using tables shared with Merkle hashing.
+///
+/// Tables are initialized per generator on first use. Note commitments initialize
+/// about 4 MiB of tables; the maximum-length input initializes about 6 MiB.
+/// Initialization can dominate hashing time in short-lived workloads.
+/// Lookup indices depend on the input, so this function is not constant-time.
+///
+/// # Panics
+///
+/// Panics for Merkle personalizations of 63 or greater, or if `bits` contains more
+/// than 1128 bits (six generators, including the six personalization bits).
 pub fn pedersen_hash<I>(personalization: Personalization, bits: I) -> jubjub::SubgroupPoint
 where
     I: IntoIterator<Item = bool>,
 {
-    let mut bits = personalization.get_bits().into_iter().chain(bits);
-
-    let mut result = jubjub::SubgroupPoint::identity();
-    let mut generators = crate::constants::PEDERSEN_HASH_EXP_TABLE.iter();
-
-    loop {
-        let mut acc = jubjub::Fr::zero();
-        let mut cur = jubjub::Fr::one();
-        let mut chunks_remaining = PEDERSEN_HASH_CHUNKS_PER_GENERATOR;
-        let mut encountered_bits = false;
-
-        // Grab three bits from the input
-        while let Some(a) = bits.next() {
-            encountered_bits = true;
-
-            let b = bits.next().unwrap_or(false);
-            let c = bits.next().unwrap_or(false);
-
-            // Start computing this portion of the scalar
-            let mut tmp = cur;
-            if a {
-                tmp.add_assign(&cur);
-            }
-            cur = cur.double(); // 2^1 * cur
-            if b {
-                tmp.add_assign(&cur);
-            }
-
-            // conditionally negate
-            if c {
-                tmp = tmp.neg();
-            }
-
-            acc.add_assign(&tmp);
-
-            chunks_remaining -= 1;
-
-            if chunks_remaining == 0 {
-                break;
-            } else {
-                cur = cur.double().double().double(); // 2^4 * cur
-            }
-        }
-
-        if !encountered_bits {
-            break;
-        }
-
-        let mut table: &[Vec<jubjub::SubgroupPoint>] =
-            generators.next().expect("we don't have enough generators");
-        let window = PEDERSEN_HASH_EXP_WINDOW_SIZE as usize;
-        let window_mask = (1u64 << window) - 1;
-
-        let acc = acc.to_repr();
-        let num_limbs: usize = acc.as_ref().len() / 8;
-        let mut limbs = vec![0u64; num_limbs + 1];
-        for (src, dst) in acc.chunks_exact(8).zip(limbs[..num_limbs].iter_mut()) {
-            *dst = u64::from_le_bytes(src.try_into().expect("correct length"));
-        }
-
-        let mut tmp = jubjub::SubgroupPoint::identity();
-
-        let mut pos = 0;
-        while pos < jubjub::Fr::NUM_BITS as usize {
-            let u64_idx = pos / 64;
-            let bit_idx = pos % 64;
-            let i = (if bit_idx + window < 64 {
-                // This window's bits are contained in a single u64.
-                limbs[u64_idx] >> bit_idx
-            } else {
-                // Combine the current u64's bits with the bits from the next u64.
-                (limbs[u64_idx] >> bit_idx) | (limbs[u64_idx + 1] << (64 - bit_idx))
-            } & window_mask) as usize;
-
-            tmp += table[0][i];
-
-            pos += window;
-            table = &table[1..];
-        }
-
-        result += tmp;
-    }
-
-    result
+    windowed::hash(personalization, bits)
 }
 
 #[cfg(test)]
@@ -148,6 +73,11 @@ pub mod test {
             // The 6 bits prefix is handled separately
             assert_eq!(v.personalization.get_bits(), &input_bools[..6]);
 
+            let expected = jubjub::ExtendedPoint::from(reference::pedersen_hash(
+                v.personalization,
+                input_bools[6..].iter().copied(),
+            ))
+            .to_affine();
             let p = jubjub::ExtendedPoint::from(pedersen_hash(
                 v.personalization,
                 input_bools.into_iter().skip(6),
@@ -156,6 +86,66 @@ pub mod test {
 
             assert_eq!(p.get_u().to_string(), v.hash_u);
             assert_eq!(p.get_v().to_string(), v.hash_v);
+            assert_eq!(p, expected);
         }
+    }
+
+    #[test]
+    fn matches_scalar_reference_at_every_input_length() {
+        use rand_core::{Rng, SeedableRng};
+        use rand_xorshift::XorShiftRng;
+
+        let mut rng = XorShiftRng::from_seed([23; 16]);
+        let bits: Vec<_> = (0..1128).map(|_| rng.next_u32() & 1 != 0).collect();
+        for personalization in [
+            Personalization::NoteCommitment,
+            Personalization::MerkleTree(0),
+            Personalization::MerkleTree(31),
+            Personalization::MerkleTree(62),
+        ] {
+            for len in 0..=bits.len() {
+                assert_eq!(
+                    pedersen_hash(personalization, bits[..len].iter().copied()),
+                    reference::pedersen_hash(personalization, bits[..len].iter().copied()),
+                    "{len} input bits"
+                );
+            }
+            for len in [
+                0, 1, 2, 3, 8, 9, 10, 182, 183, 184, 371, 372, 373, 509, 510, 511, 560, 561, 562,
+                575, 576, 577, 1126, 1127, 1128,
+            ] {
+                for bit in [false, true] {
+                    assert_eq!(
+                        pedersen_hash(personalization, core::iter::repeat_n(bit, len)),
+                        reference::pedersen_hash(personalization, core::iter::repeat_n(bit, len)),
+                        "{len} copies of {bit}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn consumes_non_send_unknown_length_input_once() {
+        use alloc::rc::Rc;
+        use core::cell::Cell;
+
+        let reads = Rc::new(Cell::new(0));
+        let mut source = [true; 576].into_iter();
+        let bits = core::iter::from_fn(|| source.next()).inspect(|_| {
+            reads.set(reads.get() + 1);
+        });
+        assert_eq!(bits.size_hint(), (0, None));
+        assert_eq!(
+            pedersen_hash(Personalization::NoteCommitment, bits),
+            reference::pedersen_hash(Personalization::NoteCommitment, [true; 576])
+        );
+        assert_eq!(reads.get(), 576);
+    }
+
+    #[test]
+    #[should_panic(expected = "we don't have enough generators")]
+    fn rejects_input_beyond_generator_capacity() {
+        pedersen_hash(Personalization::NoteCommitment, [false; 1129]);
     }
 }

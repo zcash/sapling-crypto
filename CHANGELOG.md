@@ -9,16 +9,18 @@ and this library adheres to Rust's notion of
 
 ### Added
 - `sapling_crypto::Node::combine_batch`
-- `runtime-precomputation` feature flag (not enabled by default). When it is
-  enabled, `sapling_crypto::merkle_hash`, `Node::combine_batch` and the
-  `incrementalmerkletree::Hashable` methods of `Node` build about 2.7 MiB of
-  lookup tables on first use. Their outputs are unchanged.
 
 ### Changed
 - `multicore` now requires `std` and Rayon, including when `circuit` is disabled.
   Builds for targets without `std` must disable default features and leave
   `multicore` disabled.
 - Migrated to `incrementalmerkletree` 0.9.1.
+- Pedersen hashing and Merkle hashing share window tables initialized per
+  generator. Merkle-only workloads initialize about 3 MiB, note commitments
+  about 4 MiB, and maximum-length inputs about 6 MiB, excluding allocator
+  overhead. Outputs are unchanged. The public `PEDERSEN_HASH_EXP_TABLE` remains
+  available, but hashing no longer initializes it. Table construction can
+  increase first-call latency; steady-state hashing avoids that cost.
 - `sapling_crypto::Node` now overrides
   `incrementalmerkletree::Hashable::combine_pairs`. With `multicore` (enabled by default),
   a call with 64 or more pairs runs on the current `rayon` thread
