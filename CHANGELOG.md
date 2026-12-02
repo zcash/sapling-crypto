@@ -7,6 +7,10 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+- `sapling_crypto::circuit::{SpendVerifyingKey, OutputVerifyingKey}::{read, write}`,
+  so a verifier can load the verifying keys without the full proving parameters.
+
 ## [0.9.0] - 2026-09-30
 
 ### Changed
