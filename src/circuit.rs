@@ -584,6 +584,19 @@ impl SpendParameters {
 pub struct SpendVerifyingKey(pub(crate) groth16::VerifyingKey<Bls12>);
 
 impl SpendVerifyingKey {
+    /// Reads the verifying key from its encoding.
+    ///
+    /// This lets a verifier load just the verifying key, without the full
+    /// [`SpendParameters`].
+    pub fn read<R: io::Read>(reader: R) -> io::Result<Self> {
+        groth16::VerifyingKey::<Bls12>::read(reader).map(Self)
+    }
+
+    /// Writes the verifying key in the encoding [`SpendVerifyingKey::read`] accepts.
+    pub fn write<W: io::Write>(&self, writer: W) -> io::Result<()> {
+        self.0.write(writer)
+    }
+
     /// Performs precomputations optimized for verifying individual proofs.
     pub fn prepare(&self) -> PreparedSpendVerifyingKey {
         PreparedSpendVerifyingKey(groth16::prepare_verifying_key(&self.0))
@@ -622,6 +635,19 @@ impl OutputParameters {
 pub struct OutputVerifyingKey(pub(crate) groth16::VerifyingKey<Bls12>);
 
 impl OutputVerifyingKey {
+    /// Reads the verifying key from its encoding.
+    ///
+    /// This lets a verifier load just the verifying key, without the full
+    /// [`OutputParameters`].
+    pub fn read<R: io::Read>(reader: R) -> io::Result<Self> {
+        groth16::VerifyingKey::<Bls12>::read(reader).map(Self)
+    }
+
+    /// Writes the verifying key in the encoding [`OutputVerifyingKey::read`] accepts.
+    pub fn write<W: io::Write>(&self, writer: W) -> io::Result<()> {
+        self.0.write(writer)
+    }
+
     /// Performs precomputations optimized for verifying individual proofs.
     pub fn prepare(&self) -> PreparedOutputVerifyingKey {
         PreparedOutputVerifyingKey(groth16::prepare_verifying_key(&self.0))
@@ -1072,4 +1098,35 @@ fn test_output_circuit_with_bls12_381() {
             );
         }
     }
+}
+
+#[test]
+fn verifying_key_encoding_round_trip() {
+    use bls12_381::{G1Affine, G2Affine};
+
+    let vk = groth16::VerifyingKey::<Bls12> {
+        alpha_g1: G1Affine::generator(),
+        beta_g1: G1Affine::generator(),
+        beta_g2: G2Affine::generator(),
+        gamma_g2: G2Affine::generator(),
+        delta_g1: G1Affine::generator(),
+        delta_g2: G2Affine::generator(),
+        ic: vec![G1Affine::generator(); 3],
+    };
+    let mut encoding = vec![];
+    vk.write(&mut encoding).unwrap();
+
+    let spend_vk = SpendVerifyingKey::read(&encoding[..]).unwrap();
+    let mut spend_encoding = vec![];
+    spend_vk.write(&mut spend_encoding).unwrap();
+    assert!(spend_vk.0 == vk);
+    assert_eq!(spend_encoding, encoding);
+
+    let output_vk = OutputVerifyingKey::read(&encoding[..]).unwrap();
+    let mut output_encoding = vec![];
+    output_vk.write(&mut output_encoding).unwrap();
+    assert!(output_vk.0 == vk);
+    assert_eq!(output_encoding, encoding);
+
+    assert!(SpendVerifyingKey::read(&encoding[..encoding.len() - 1]).is_err());
 }
