@@ -20,10 +20,17 @@ use crate::constants::{PEDERSEN_HASH_CHUNKS_PER_GENERATOR, PEDERSEN_HASH_GENERAT
 
 use super::Personalization;
 
-const PERSONALIZATION_BITS: usize = 6;
+const PERSONALIZATION_BITS: usize = Personalization::BITS;
+
+/// Cofactor of the Jubjub curve: the factor that `CofactorGroup::clear_cofactor`
+/// (jubjub's `mul_by_cofactor`, three doublings) multiplies by. jubjub does not export it.
+const COFACTOR: u64 = 8;
+
+/// Bits per `u64` word of the packed Merkle input
+const WORD_BITS: usize = u64::BITS as usize;
 
 /// Low bits of each child read by the hash (bit 255 ignored, canonical or not)
-const CHILD_BITS: usize = bls12_381::Scalar::NUM_BITS as usize;
+pub(super) const CHILD_BITS: usize = bls12_381::Scalar::NUM_BITS as usize;
 
 /// Personalization ‖ lhs ‖ rhs
 const INPUT_BITS: usize = PERSONALIZATION_BITS + 2 * CHILD_BITS;
@@ -31,11 +38,32 @@ const INPUT_BITS: usize = PERSONALIZATION_BITS + 2 * CHILD_BITS;
 /// Input bits per Pedersen hash chunk
 const CHUNK_BITS: usize = 3;
 
+/// Doublings from one chunk's base to the next: the spec weights chunk `j` of a segment
+/// by `2^(4(j-1))`, one bit more than [`CHUNK_BITS`], so chunk encodings never overlap.
+const CHUNK_STEP_DOUBLINGS: usize = CHUNK_BITS + 1;
+
+/// Bit `c` of a chunk `abc` (a = bit 0), which negates the chunk's encoding
+const CHUNK_SIGN_BIT: usize = 1 << (CHUNK_BITS - 1);
+
+const _: () = assert!(
+    CHUNK_BITS == 3,
+    "the Sapling chunk encoding is defined for 3-bit chunks"
+);
+
 /// 512 affine Niels entries per full window (48 KiB)
 const WINDOW_CHUNKS: usize = 3;
 
-const WINDOW_BITS: usize = CHUNK_BITS * WINDOW_CHUNKS;
+pub(super) const WINDOW_BITS: usize = CHUNK_BITS * WINDOW_CHUNKS;
 const WINDOWS_PER_GENERATOR: usize = PEDERSEN_HASH_CHUNKS_PER_GENERATOR / WINDOW_CHUNKS;
+
+/// Input bits one generator covers, personalization included
+#[cfg(test)]
+pub(super) const SEGMENT_BITS: usize = PEDERSEN_HASH_CHUNKS_PER_GENERATOR * CHUNK_BITS;
+
+/// Longest message the generators can hash, excluding the personalization bits
+#[cfg(test)]
+pub(super) const MAX_MESSAGE_BITS: usize =
+    PEDERSEN_HASH_GENERATORS.len() * SEGMENT_BITS - PERSONALIZATION_BITS;
 
 const _: () = assert!(
     PEDERSEN_HASH_CHUNKS_PER_GENERATOR % WINDOW_CHUNKS == 0,
@@ -44,7 +72,9 @@ const _: () = assert!(
 
 struct Window {
     entries: Box<[AffineNielsPoint]>,
-    /// Contributions of absent chunks when only one or two chunks are present.
+    /// `padding[c - 1]` is what `entries` adds for the absent chunks `c..` when only the
+    /// first `c` chunks are present: the sum of their bases, since an absent chunk reads
+    /// as `000` and `enc(000) = 1`.
     padding: [AffineNielsPoint; WINDOW_CHUNKS - 1],
 }
 
@@ -74,19 +104,28 @@ fn generator_tables(generator: usize) -> &'static [Window] {
 static INITIALIZED_GENERATORS: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
+/// `[COFACTOR^-1 mod r]G` for the given generator.
+///
+/// Every generator has order r, so `clear_cofactor` maps it back to `G`.
+fn scaled_generator(generator: usize) -> ExtendedPoint {
+    let inverse_cofactor = jubjub::Fr::from(COFACTOR).invert().unwrap();
+    ExtendedPoint::from(PEDERSEN_HASH_GENERATORS[generator] * inverse_cofactor)
+}
+
+/// The bases of the next [`WINDOW_CHUNKS`] chunks, starting at `*next`, which advances
+/// past them.
+fn window_bases(next: &mut ExtendedPoint) -> [ExtendedPoint; WINDOW_CHUNKS] {
+    core::array::from_fn(|_| {
+        let base = *next;
+        *next = (0..CHUNK_STEP_DOUBLINGS).fold(base, |point, _| point.double());
+        base
+    })
+}
+
 fn build_generator(generator: usize) -> Box<[Window]> {
-    // Every generator has order r, so [8]([8^-1]G) = G.
-    let inverse_cofactor = jubjub::Fr::from(8).invert().unwrap();
-    let mut next = ExtendedPoint::from(PEDERSEN_HASH_GENERATORS[generator] * inverse_cofactor);
+    let mut next = scaled_generator(generator);
     let tables = (0..WINDOWS_PER_GENERATOR)
-        .map(|_| {
-            let bases = core::array::from_fn(|_| {
-                let base = next;
-                next = next.double().double().double().double();
-                base
-            });
-            sums(&bases)
-        })
+        .map(|_| sums(&window_bases(&mut next)))
         .collect();
     #[cfg(test)]
     INITIALIZED_GENERATORS.fetch_or(1 << generator, core::sync::atomic::Ordering::Relaxed);
@@ -117,11 +156,16 @@ fn sums(bases: &[ExtendedPoint; WINDOW_CHUNKS]) -> Window {
         },
     );
     // A missing chunk contributes nothing, unlike a present 000 chunk, which adds its base.
-    points.extend([bases[1] + bases[2], bases[2]]);
+    // Padding for `c` present chunks is the sum of the bases of chunks `c..`.
+    points.extend((1..WINDOW_CHUNKS).map(|present| {
+        bases[present..]
+            .iter()
+            .fold(ExtendedPoint::identity(), |sum, base| sum + base)
+    }));
     let mut entries: Vec<_> = jubjub::batch_normalize(&mut points)
         .map(|point| point.to_niels())
         .collect();
-    let padding = [entries[1 << WINDOW_BITS], entries[(1 << WINDOW_BITS) + 1]];
+    let padding = core::array::from_fn(|i| entries[(1 << WINDOW_BITS) + i]);
     entries.truncate(1 << WINDOW_BITS);
     Window {
         entries: entries.into_boxed_slice(),
@@ -163,25 +207,24 @@ where
 
 /// `enc(abc) · base` for each chunk value `abc` (a = bit 0): `1 + a + 2b`, negated if `c`
 fn encodings(base: &ExtendedPoint) -> [ExtendedPoint; 1 << CHUNK_BITS] {
-    let multiples = [
-        *base,
-        base.double(),
-        base.double() + base,
-        base.double().double(),
-    ];
-    core::array::from_fn(|abc| match abc & 4 {
-        0 => multiples[abc & 3],
-        _ => -multiples[abc & 3],
+    // `multiples[m]` = `(m + 1) · base`, for every magnitude `m` of the low bits `ab`
+    let mut multiples = [*base; CHUNK_SIGN_BIT];
+    for m in 1..CHUNK_SIGN_BIT {
+        multiples[m] = multiples[m - 1] + base;
+    }
+    core::array::from_fn(|abc| match abc & CHUNK_SIGN_BIT {
+        0 => multiples[abc & (CHUNK_SIGN_BIT - 1)],
+        _ => -multiples[abc & (CHUNK_SIGN_BIT - 1)],
     })
 }
 
 /// `pedersen_hash(MerkleTree(depth), lhs[..CHILD_BITS] ‖ rhs[..CHILD_BITS])`, still projective
 ///
-/// - Panics if `depth` >= 63 (same as [`super::Personalization::MerkleTree`])
+/// - Panics if `depth` >= [`Personalization::MERKLE_DEPTH_LIMIT`] (63), as
+///   [`Personalization::MerkleTree`] does
 pub(crate) fn merkle_hash(depth: usize, lhs: &[u8; 32], rhs: &[u8; 32]) -> ExtendedPoint {
-    // all-ones = `Personalization::NoteCommitment`
-    assert!(depth < (1 << PERSONALIZATION_BITS) - 1);
-    let mut words = [0u64; INPUT_BITS.div_ceil(64)];
+    assert!(depth < Personalization::MERKLE_DEPTH_LIMIT);
+    let mut words = [0u64; INPUT_BITS.div_ceil(WORD_BITS)];
     words[0] = depth as u64;
     place_child(&mut words, lhs, PERSONALIZATION_BITS);
     place_child(&mut words, rhs, PERSONALIZATION_BITS + CHILD_BITS);
@@ -195,27 +238,33 @@ pub(crate) fn merkle_hash(depth: usize, lhs: &[u8; 32], rhs: &[u8; 32]) -> Exten
 
 /// ORs `child`'s low [`CHILD_BITS`] little-endian bits into `words` from bit `at`
 fn place_child(words: &mut [u64], child: &[u8; 32], at: usize) {
-    let (limbs, _) = child.as_chunks::<8>();
+    let (limbs, rest) = child.as_chunks::<{ core::mem::size_of::<u64>() }>();
+    debug_assert!(rest.is_empty());
     for (i, limb) in limbs.iter().enumerate() {
-        let limb = u64::from_le_bytes(*limb);
-        let limb = match i {
-            3 => limb & (u64::MAX >> (256 - CHILD_BITS)),
-            _ => limb,
+        // Bits of this limb that fall below `CHILD_BITS`: all of them, except in the limb
+        // that holds bit `CHILD_BITS`, and none after it.
+        let kept = CHILD_BITS.saturating_sub(WORD_BITS * i).min(WORD_BITS);
+        let limb = match kept {
+            0 => 0,
+            kept => u64::from_le_bytes(*limb) & (u64::MAX >> (WORD_BITS - kept)),
         };
-        let (word, shift) = ((at + 64 * i) / 64, (at + 64 * i) % 64);
+        let (word, shift) = (
+            (at + WORD_BITS * i) / WORD_BITS,
+            (at + WORD_BITS * i) % WORD_BITS,
+        );
         words[word] |= limb << shift;
         if shift > 0 {
-            words[word + 1] |= limb >> (64 - shift);
+            words[word + 1] |= limb >> (WORD_BITS - shift);
         }
     }
 }
 
 /// The [`WINDOW_BITS`] bits of `words` from bit `at`
 fn window_bits(words: &[u64], at: usize) -> usize {
-    let (word, shift) = (at / 64, at % 64);
+    let (word, shift) = (at / WORD_BITS, at % WORD_BITS);
     let low = words[word] >> shift;
-    let high = match shift + WINDOW_BITS > 64 {
-        true => words[word + 1] << (64 - shift),
+    let high = match shift + WINDOW_BITS > WORD_BITS {
+        true => words[word + 1] << (WORD_BITS - shift),
         false => 0,
     };
     ((low | high) & ((1 << WINDOW_BITS) - 1)) as usize
@@ -230,7 +279,39 @@ mod tests {
     use rand_xorshift::XorShiftRng;
 
     use super::{generator_tables, merkle_hash, CHILD_BITS, WINDOWS_PER_GENERATOR, WINDOW_BITS};
-    use crate::pedersen_hash::{reference::pedersen_hash, Personalization};
+    use crate::{
+        constants::PEDERSEN_HASH_GENERATORS,
+        pedersen_hash::{reference::pedersen_hash, Personalization},
+    };
+
+    /// Every depth that `Personalization::MerkleTree` accepts
+    const DEPTHS: core::ops::Range<usize> = 0..Personalization::MERKLE_DEPTH_LIMIT;
+
+    #[test]
+    fn cofactor_matches_clear_cofactor() {
+        use group::cofactor::CofactorGroup;
+
+        for (generator, expected) in PEDERSEN_HASH_GENERATORS.iter().enumerate() {
+            assert_eq!(
+                super::scaled_generator(generator).clear_cofactor(),
+                *expected
+            );
+        }
+    }
+
+    #[test]
+    fn personalization_bits_match_get_bits() {
+        assert_eq!(
+            Personalization::NoteCommitment.get_bits().len(),
+            super::PERSONALIZATION_BITS
+        );
+        for depth in DEPTHS {
+            assert_eq!(
+                Personalization::MerkleTree(depth).get_bits().len(),
+                super::PERSONALIZATION_BITS
+            );
+        }
+    }
 
     /// Reference packs bit by bit through the unwindowed hash
     fn reference(depth: usize, lhs: &[u8; 32], rhs: &[u8; 32]) -> ExtendedPoint {
@@ -249,11 +330,7 @@ mod tests {
         let mut random = [0; 32];
         rng.fill_bytes(&mut random);
         // bls12_381 r − 1, largest canonical node
-        let max_canonical: [u8; 32] = [
-            0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xfe, 0x5b, 0xfe, 0xff, 0x02, 0xa4,
-            0xbd, 0x53, 0x05, 0xd8, 0xa1, 0x09, 0x08, 0xd8, 0x39, 0x33, 0x48, 0x7d, 0x9d, 0x29,
-            0x53, 0xa7, 0xed, 0x73,
-        ];
+        let max_canonical = (-bls12_381::Scalar::one()).to_bytes();
         let mut children: [(&str, [u8; 32]); 5] = [
             ("zero", [0; 32]),
             ("low byte", [1; 32]),
@@ -262,7 +339,7 @@ mod tests {
             ("random", random),
         ];
 
-        for depth in 0..63 {
+        for depth in DEPTHS {
             rng.fill_bytes(&mut children[4].1);
             for (lhs_name, lhs) in &children {
                 for (rhs_name, rhs) in &children {
@@ -278,7 +355,7 @@ mod tests {
 
     #[test]
     fn merkle_hash_matches_reference_for_each_child_bit() {
-        for depth in [0, 31, 62] {
+        for depth in [DEPTHS.start, DEPTHS.end / 2, DEPTHS.end - 1] {
             for bit in 0..256 {
                 let mut child = [0; 32];
                 child[bit / 8] = 1 << (bit % 8);
@@ -296,7 +373,7 @@ mod tests {
     #[test]
     fn merkle_hash_matches_random_children_and_ignores_bit_255() {
         let rng = &mut XorShiftRng::from_seed([17; 16]);
-        for depth in 0..63 {
+        for depth in DEPTHS {
             for _ in 0..16 {
                 let (mut lhs, mut rhs) = ([0; 32], [0; 32]);
                 rng.fill_bytes(&mut lhs);
@@ -313,7 +390,7 @@ mod tests {
 
     #[test]
     fn table_payload_is_bounded_per_generator() {
-        for generator in 0..6 {
+        for generator in 0..PEDERSEN_HASH_GENERATORS.len() {
             let tables = generator_tables(generator);
             assert_eq!(tables.len(), WINDOWS_PER_GENERATOR);
             assert!(tables
@@ -324,33 +401,28 @@ mod tests {
                 .map(|table| table.entries.len() + table.padding.len())
                 .sum::<usize>()
                 * size_of::<AffineNielsPoint>();
+            // Pinned on purpose: 21 windows × (512 entries + 2 padding) × 96-byte
+            // `AffineNielsPoint`. A change here changes the documented memory figures.
             assert_eq!(bytes, 1_036_224);
         }
     }
 
     #[test]
     fn partial_windows_omit_absent_chunks() {
-        use super::{encodings, CHUNK_BITS, WINDOW_CHUNKS};
-        use crate::constants::PEDERSEN_HASH_GENERATORS;
+        use super::{encodings, scaled_generator, window_bases, CHUNK_BITS, WINDOW_CHUNKS};
 
-        let mut next = ExtendedPoint::from(
-            PEDERSEN_HASH_GENERATORS[0] * jubjub::Fr::from(8).invert().unwrap(),
-        );
-        let bases: [_; WINDOW_CHUNKS] = core::array::from_fn(|_| {
-            let base = next;
-            next = next.double().double().double().double();
-            base
-        });
+        let bases = window_bases(&mut scaled_generator(0));
         let table = &generator_tables(0)[0];
         for bits in 1..=WINDOW_BITS {
             let chunks = bits.div_ceil(CHUNK_BITS);
             for value in 0..1 << bits {
-                let expected = bases[..chunks]
-                    .iter()
-                    .enumerate()
-                    .fold(ExtendedPoint::identity(), |sum, (chunk, base)| {
-                        sum + encodings(base)[(value >> (CHUNK_BITS * chunk)) & 7]
-                    });
+                let expected = bases[..chunks].iter().enumerate().fold(
+                    ExtendedPoint::identity(),
+                    |sum, (chunk, base)| {
+                        let digit = (value >> (CHUNK_BITS * chunk)) & ((1 << CHUNK_BITS) - 1);
+                        sum + encodings(base)[digit]
+                    },
+                );
                 let mut actual = ExtendedPoint::identity() + table.entries[value];
                 if chunks < WINDOW_CHUNKS {
                     actual -= table.padding[chunks - 1];
@@ -394,13 +466,16 @@ mod tests {
         assert_eq!(INITIALIZED_GENERATORS.load(Ordering::Relaxed), 0b001111);
         merkle_hash(0, &[0; 32], &[0; 32]);
         assert_eq!(INITIALIZED_GENERATORS.load(Ordering::Relaxed), 0b001111);
-        pedersen_hash(Personalization::NoteCommitment, [false; 1128]);
+        pedersen_hash(
+            Personalization::NoteCommitment,
+            [false; super::MAX_MESSAGE_BITS],
+        );
         assert_eq!(INITIALIZED_GENERATORS.load(Ordering::Relaxed), 0b111111);
     }
 
     #[test]
     #[should_panic]
     fn merkle_hash_refuses_the_note_commitment_personalization() {
-        merkle_hash(63, &[0; 32], &[0; 32]);
+        merkle_hash(Personalization::MERKLE_DEPTH_LIMIT, &[0; 32], &[0; 32]);
     }
 }

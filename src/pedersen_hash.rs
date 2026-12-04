@@ -17,13 +17,20 @@ pub enum Personalization {
 }
 
 impl Personalization {
+    /// Number of personalization bits prepended to every Pedersen hash input.
+    pub(crate) const BITS: usize = 6;
+
+    /// Exclusive upper bound on Merkle tree depths. The all-ones value is reserved for
+    /// [`Personalization::NoteCommitment`].
+    pub(crate) const MERKLE_DEPTH_LIMIT: usize = (1 << Self::BITS) - 1;
+
     pub fn get_bits(&self) -> Vec<bool> {
         match *self {
-            Personalization::NoteCommitment => vec![true, true, true, true, true, true],
+            Personalization::NoteCommitment => vec![true; Self::BITS],
             Personalization::MerkleTree(num) => {
-                assert!(num < 63);
+                assert!(num < Self::MERKLE_DEPTH_LIMIT);
 
-                (0..6).map(|i| (num >> i) & 1 == 1).collect()
+                (0..Self::BITS).map(|i| (num >> i) & 1 == 1).collect()
             }
         }
     }
@@ -53,6 +60,9 @@ pub mod test {
     use group::Curve;
 
     use super::*;
+
+    /// Note commitment message: 64-bit value, then the 256-bit encodings of g_d and pk_d.
+    const NOTE_COMMITMENT_MESSAGE_BITS: usize = 64 + 256 + 256;
 
     pub struct TestVector<'a> {
         pub personalization: Personalization,
@@ -95,13 +105,34 @@ pub mod test {
         use rand_core::{Rng, SeedableRng};
         use rand_xorshift::XorShiftRng;
 
+        use super::windowed::{CHILD_BITS, MAX_MESSAGE_BITS, SEGMENT_BITS, WINDOW_BITS};
+
         let mut rng = XorShiftRng::from_seed([23; 16]);
-        let bits: Vec<_> = (0..1128).map(|_| rng.next_u32() & 1 != 0).collect();
+        let bits: Vec<_> = (0..MAX_MESSAGE_BITS)
+            .map(|_| rng.next_u32() & 1 != 0)
+            .collect();
+        // Message lengths where a window, a generator segment or a real input ends. Each
+        // boundary is measured after the personalization bits, which share the first window.
+        let generators = crate::constants::PEDERSEN_HASH_GENERATORS.len();
+        let boundaries = [
+            WINDOW_BITS - Personalization::BITS,
+            2 * WINDOW_BITS - Personalization::BITS,
+            2 * CHILD_BITS,
+            NOTE_COMMITMENT_MESSAGE_BITS,
+        ]
+        .into_iter()
+        .chain((1..=generators).map(|g| g * SEGMENT_BITS - Personalization::BITS));
+        let lengths: Vec<usize> = [0, 1, 2]
+            .into_iter()
+            .chain(boundaries.flat_map(|b| [b - 1, b, b + 1]))
+            .filter(|&len| len <= MAX_MESSAGE_BITS)
+            .collect();
+        let last_depth = Personalization::MERKLE_DEPTH_LIMIT - 1;
         for personalization in [
             Personalization::NoteCommitment,
             Personalization::MerkleTree(0),
-            Personalization::MerkleTree(31),
-            Personalization::MerkleTree(62),
+            Personalization::MerkleTree(last_depth / 2),
+            Personalization::MerkleTree(last_depth),
         ] {
             for len in 0..=bits.len() {
                 assert_eq!(
@@ -110,10 +141,7 @@ pub mod test {
                     "{len} input bits"
                 );
             }
-            for len in [
-                0, 1, 2, 3, 8, 9, 10, 182, 183, 184, 371, 372, 373, 509, 510, 511, 560, 561, 562,
-                575, 576, 577, 1126, 1127, 1128,
-            ] {
+            for &len in &lengths {
                 for bit in [false, true] {
                     assert_eq!(
                         pedersen_hash(personalization, core::iter::repeat_n(bit, len)),
@@ -131,21 +159,27 @@ pub mod test {
         use core::cell::Cell;
 
         let reads = Rc::new(Cell::new(0));
-        let mut source = [true; 576].into_iter();
+        let mut source = [true; NOTE_COMMITMENT_MESSAGE_BITS].into_iter();
         let bits = core::iter::from_fn(|| source.next()).inspect(|_| {
             reads.set(reads.get() + 1);
         });
         assert_eq!(bits.size_hint(), (0, None));
         assert_eq!(
             pedersen_hash(Personalization::NoteCommitment, bits),
-            reference::pedersen_hash(Personalization::NoteCommitment, [true; 576])
+            reference::pedersen_hash(
+                Personalization::NoteCommitment,
+                [true; NOTE_COMMITMENT_MESSAGE_BITS]
+            )
         );
-        assert_eq!(reads.get(), 576);
+        assert_eq!(reads.get(), NOTE_COMMITMENT_MESSAGE_BITS);
     }
 
     #[test]
     #[should_panic(expected = "we don't have enough generators")]
     fn rejects_input_beyond_generator_capacity() {
-        pedersen_hash(Personalization::NoteCommitment, [false; 1129]);
+        pedersen_hash(
+            Personalization::NoteCommitment,
+            [false; windowed::MAX_MESSAGE_BITS + 1],
+        );
     }
 }

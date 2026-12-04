@@ -235,12 +235,12 @@ impl Hashable for Node {
             if pairs
                 .size_hint()
                 .1
-                .is_some_and(|len| len < 2 * MIN_PAIRS_PER_TASK)
+                .is_some_and(|len| len < MIN_PARALLEL_PAIRS)
             {
                 return Self::combine_batch(level, pairs);
             }
             let pairs: Vec<_> = pairs.collect();
-            if pairs.len() < 2 * MIN_PAIRS_PER_TASK {
+            if pairs.len() < MIN_PARALLEL_PAIRS {
                 return Self::combine_batch(level, pairs);
             }
             let threads = rayon::current_num_threads();
@@ -274,6 +274,15 @@ const MIN_PAIRS_PER_TASK: usize = 32;
 /// Most pairs per rayon task (more tasks than threads: balance across P- and E-cores)
 #[cfg(feature = "multicore")]
 const MAX_PAIRS_PER_TASK: usize = 256;
+
+/// Batches with fewer pairs are hashed on the calling thread (two minimum-size tasks).
+#[cfg(feature = "multicore")]
+const MIN_PARALLEL_PAIRS: usize = 2 * MIN_PAIRS_PER_TASK;
+
+// The threshold is written out in the `combine_pairs` docs, CHANGELOG.md and
+// tests/combine_pairs_pool.rs; update them together with this value.
+#[cfg(feature = "multicore")]
+const _: () = assert!(MIN_PARALLEL_PAIRS == 64, "update the documented threshold");
 
 impl From<Node> for bls12_381::Scalar {
     fn from(node: Node) -> Self {
@@ -327,7 +336,7 @@ mod tests {
     #[test]
     fn public_merkle_hash_matches_reference_for_arbitrary_child_bytes() {
         use crate::pedersen_hash::{reference::pedersen_hash, Personalization};
-        use group::Curve;
+        use group::{ff::PrimeField, Curve};
 
         let mut high_bit = [0; 32];
         high_bit[31] = 0x80;
@@ -340,7 +349,8 @@ mod tests {
                 ([0x55; 32], [0xaa; 32]),
             ] {
                 let bits = |child: [u8; 32]| {
-                    (0..255).map(move |bit| (child[bit / 8] >> (bit % 8)) & 1 != 0)
+                    (0..bls12_381::Scalar::NUM_BITS as usize)
+                        .map(move |bit| (child[bit / 8] >> (bit % 8)) & 1 != 0)
                 };
                 let expected = jubjub::ExtendedPoint::from(pedersen_hash(
                     Personalization::MerkleTree(depth),
