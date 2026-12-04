@@ -31,15 +31,10 @@ fn empty_roots() -> Vec<Node> {
 
 /// Compute a parent node in the Sapling commitment tree given its two children.
 pub fn merkle_hash(depth: usize, lhs: &[u8; 32], rhs: &[u8; 32]) -> [u8; 32] {
-    merkle_hash_point(depth, lhs, rhs)
+    windowed::merkle_hash_projective(depth, lhs, rhs)
         .to_affine()
         .get_u()
         .to_repr()
-}
-
-/// MerkleCRH^Sapling over each child's low 255 bits, still projective (callers normalize)
-fn merkle_hash_point(depth: usize, lhs: &[u8; 32], rhs: &[u8; 32]) -> jubjub::ExtendedPoint {
-    windowed::merkle_hash(depth, lhs, rhs)
 }
 
 /// The root of a Sapling commitment tree.
@@ -133,13 +128,19 @@ impl Node {
     /// Consumes the input iterator once and returns one digest per pair, preserving order.
     /// An empty iterator returns an empty vector.
     ///
+    /// This always runs on the calling thread, whatever the batch size and features. It is
+    /// the batched alternative to [`Hashable::combine_pairs`] for callers that must not
+    /// touch rayon, which `combine_pairs` does for wide batches when `multicore` is
+    /// enabled.
+    ///
     /// # Panics
     ///
     /// Panics if `pairs` is not empty and `level` is 63 or greater.
-    pub fn combine_batch<'a>(
-        level: Level,
-        pairs: impl IntoIterator<Item = (&'a Self, &'a Self)>,
-    ) -> Vec<Self> {
+    #[must_use]
+    pub fn combine_batch<'a, I>(level: Level, pairs: I) -> Vec<Self>
+    where
+        I: IntoIterator<Item = (&'a Self, &'a Self)>,
+    {
         let mut pairs = pairs.into_iter().peekable();
         let Some((lhs, rhs)) = pairs.next() else {
             return Vec::new();
@@ -150,7 +151,9 @@ impl Node {
 
         let mut hashes: Vec<jubjub::ExtendedPoint> = core::iter::once((lhs, rhs))
             .chain(pairs)
-            .map(|(lhs, rhs)| merkle_hash_point(level.into(), &lhs.0.to_bytes(), &rhs.0.to_bytes()))
+            .map(|(lhs, rhs)| {
+                windowed::merkle_hash_projective(level.into(), &lhs.0.to_bytes(), &rhs.0.to_bytes())
+            })
             .collect();
         jubjub::batch_normalize(&mut hashes)
             .map(|hash| Node(hash.get_u()))
@@ -164,7 +167,8 @@ impl Hashable for Node {
     }
 
     fn combine(level: Level, lhs: &Self, rhs: &Self) -> Self {
-        let hash = merkle_hash_point(level.into(), &lhs.0.to_bytes(), &rhs.0.to_bytes());
+        let hash =
+            windowed::merkle_hash_projective(level.into(), &lhs.0.to_bytes(), &rhs.0.to_bytes());
         Node(hash.to_affine().get_u())
     }
 

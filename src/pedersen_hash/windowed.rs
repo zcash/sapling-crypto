@@ -78,8 +78,29 @@ const _: () = assert!(
     "windows do not cross generator boundaries"
 );
 
+/// Entries in one full window's lookup table
+const WINDOW_ENTRIES: usize = 1 << WINDOW_BITS;
+
+/// `u64` words holding the packed Merkle input
+const INPUT_WORDS: usize = INPUT_BITS.div_ceil(WORD_BITS);
+
+/// The packed Merkle input: personalization, then both children, little-endian
+type InputWords = [u64; INPUT_WORDS];
+
+/// The lookup tables of one generator, one per window
+type GeneratorTables = [Window; WINDOWS_PER_GENERATOR];
+
+/// One window of message bits, in message order
+#[derive(Clone, Copy)]
+struct WindowInput {
+    /// The window's bits, little-endian; absent bits are zero
+    value: usize,
+    /// How many of the window's bits are present, from 1 to [`WINDOW_BITS`]
+    bits: usize,
+}
+
 struct Window {
-    entries: Box<[AffineNielsPoint]>,
+    entries: Box<[AffineNielsPoint; WINDOW_ENTRIES]>,
     /// `padding[c - 1]` is what `entries` adds for the absent chunks `c..` when only the
     /// first `c` chunks are present: the sum of their bases, since an absent chunk reads
     /// as `000` and `enc(000) = 1`.
@@ -87,14 +108,14 @@ struct Window {
 }
 
 /// Each generator is independent: initializing one never initializes another.
-fn generator_tables(generator: usize) -> &'static [Window] {
+fn generator_tables(generator: usize) -> &'static GeneratorTables {
     lazy_static! {
-        static ref G0: Box<[Window]> = build_generator(0);
-        static ref G1: Box<[Window]> = build_generator(1);
-        static ref G2: Box<[Window]> = build_generator(2);
-        static ref G3: Box<[Window]> = build_generator(3);
-        static ref G4: Box<[Window]> = build_generator(4);
-        static ref G5: Box<[Window]> = build_generator(5);
+        static ref G0: Box<GeneratorTables> = build_generator(0);
+        static ref G1: Box<GeneratorTables> = build_generator(1);
+        static ref G2: Box<GeneratorTables> = build_generator(2);
+        static ref G3: Box<GeneratorTables> = build_generator(3);
+        static ref G4: Box<GeneratorTables> = build_generator(4);
+        static ref G5: Box<GeneratorTables> = build_generator(5);
     }
     const _: () = assert!(PEDERSEN_HASH_GENERATORS.len() == 6);
     match generator {
@@ -120,71 +141,74 @@ fn scaled_generator(generator: usize) -> ExtendedPoint {
     ExtendedPoint::from(PEDERSEN_HASH_GENERATORS[generator] * inverse_cofactor)
 }
 
-/// The bases of the next [`WINDOW_CHUNKS`] chunks, starting at `*next`, which advances
-/// past them.
-fn window_bases(next: &mut ExtendedPoint) -> [ExtendedPoint; WINDOW_CHUNKS] {
-    core::array::from_fn(|_| {
-        let base = *next;
-        *next = (0..CHUNK_STEP_DOUBLINGS).fold(base, |point, _| point.double());
-        base
+/// The scaled base of each chunk the generator covers, in message order
+fn chunk_bases(generator: usize) -> impl Iterator<Item = ExtendedPoint> {
+    core::iter::successors(Some(scaled_generator(generator)), |base| {
+        Some((0..CHUNK_STEP_DOUBLINGS).fold(*base, |point, _| point.double()))
     })
+    .take(PEDERSEN_HASH_CHUNKS_PER_GENERATOR)
 }
 
-fn build_generator(generator: usize) -> Box<[Window]> {
-    let mut next = scaled_generator(generator);
-    let tables = (0..WINDOWS_PER_GENERATOR)
-        .map(|_| sums(&window_bases(&mut next)))
-        .collect();
+fn build_generator(generator: usize) -> Box<GeneratorTables> {
+    let mut bases = chunk_bases(generator);
+    let tables = Box::new(core::array::from_fn(|_| {
+        // `WINDOWS_PER_GENERATOR * WINDOW_CHUNKS` is exactly the number of chunks
+        Window::new(&core::array::from_fn(|_| {
+            bases.next().expect("one base per chunk")
+        }))
+    }));
     #[cfg(test)]
     INITIALIZED_GENERATORS.fetch_or(1 << generator, core::sync::atomic::Ordering::Relaxed);
     tables
 }
 
-/// Builds the lookup table for one window of consecutive input chunks.
-///
-/// - Inputs: `bases` holds the scaled base of each chunk, in input order.
-/// - Outputs: a table of `8^WINDOW_CHUNKS` points. Entry `i` is the sum over `k` of
-///   `enc(m_k) · bases[k]`, where `m_k` is bits `3k..3k + 3` of `i` and `enc` is the chunk
-///   encoding that [`encodings`] computes.
-fn sums(bases: &[ExtendedPoint; WINDOW_CHUNKS]) -> Window {
-    // Normalize the small set of digits first, so the larger table uses mixed additions.
-    let mut digits: Vec<_> = bases.iter().flat_map(encodings).collect();
-    let digits: Vec<_> = jubjub::batch_normalize(&mut digits)
-        .map(|point| point.to_niels())
-        .collect();
-    // The table for the first `k + 1` chunks is one copy of the table for the first `k`
-    // chunks per value of chunk `k`, each copy shifted by that value's multiple of the base.
-    let mut points = digits.chunks_exact(1 << CHUNK_BITS).fold(
-        vec![ExtendedPoint::identity()],
-        |sums, digits| {
-            digits
+impl Window {
+    /// Builds the lookup table for one window of consecutive input chunks.
+    ///
+    /// - Inputs: `bases` holds the scaled base of each chunk, in input order.
+    /// - Outputs: a table of [`WINDOW_ENTRIES`] points. Entry `i` is the sum over `k` of
+    ///   `enc(m_k) · bases[k]`, where `m_k` is bits `CHUNK_BITS·k..CHUNK_BITS·(k + 1)` of `i`
+    ///   and `enc` is the chunk encoding that [`encodings`] computes.
+    fn new(bases: &[ExtendedPoint; WINDOW_CHUNKS]) -> Self {
+        // Normalize the small set of digits first, so the larger table uses mixed additions.
+        let mut digits: Vec<_> = bases.iter().flat_map(encodings).collect();
+        let digits: Vec<_> = jubjub::batch_normalize(&mut digits)
+            .map(|point| point.to_niels())
+            .collect();
+        // The table for the first `k + 1` chunks is one copy of the table for the first `k`
+        // chunks per value of chunk `k`, each copy shifted by that value's multiple of the base.
+        let mut points = digits.chunks_exact(1 << CHUNK_BITS).fold(
+            vec![ExtendedPoint::identity()],
+            |sums, digits| {
+                digits
+                    .iter()
+                    .flat_map(|digit| sums.iter().map(move |sum| sum + digit))
+                    .collect()
+            },
+        );
+        // A missing chunk contributes nothing, unlike a present 000 chunk, which adds its base.
+        // Padding for `c` present chunks is the sum of the bases of chunks `c..`.
+        points.extend((1..WINDOW_CHUNKS).map(|present| {
+            bases[present..]
                 .iter()
-                .flat_map(|digit| sums.iter().map(move |sum| sum + digit))
-                .collect()
-        },
-    );
-    // A missing chunk contributes nothing, unlike a present 000 chunk, which adds its base.
-    // Padding for `c` present chunks is the sum of the bases of chunks `c..`.
-    points.extend((1..WINDOW_CHUNKS).map(|present| {
-        bases[present..]
-            .iter()
-            .fold(ExtendedPoint::identity(), |sum, base| sum + base)
-    }));
-    let mut entries: Vec<_> = jubjub::batch_normalize(&mut points)
-        .map(|point| point.to_niels())
-        .collect();
-    let padding = core::array::from_fn(|i| entries[(1 << WINDOW_BITS) + i]);
-    entries.truncate(1 << WINDOW_BITS);
-    Window {
-        entries: entries.into_boxed_slice(),
-        padding,
+                .fold(ExtendedPoint::identity(), |sum, base| sum + base)
+        }));
+        let mut entries: Vec<_> = jubjub::batch_normalize(&mut points)
+            .map(|point| point.to_niels())
+            .collect();
+        let padding = core::array::from_fn(|i| entries[WINDOW_ENTRIES + i]);
+        entries.truncate(WINDOW_ENTRIES);
+        let Ok(entries) = entries.into_boxed_slice().try_into() else {
+            unreachable!("one entry per window value");
+        };
+        Window { entries, padding }
     }
 }
 
-/// Evaluates windows in message order. Each item is (little-endian value, bit length).
-fn hash_windows(windows: impl IntoIterator<Item = (usize, usize)>) -> SubgroupPoint {
+/// Evaluates windows in message order.
+fn hash_windows(windows: impl IntoIterator<Item = WindowInput>) -> SubgroupPoint {
     let mut hash = ExtendedPoint::identity();
-    for (w, (value, bits)) in windows.into_iter().enumerate() {
+    for (w, WindowInput { value, bits }) in windows.into_iter().enumerate() {
         debug_assert!((1..=WINDOW_BITS).contains(&bits));
         debug_assert!(value < 1 << bits);
         let table = &generator_tables(w / WINDOWS_PER_GENERATOR)[w % WINDOWS_PER_GENERATOR];
@@ -209,7 +233,7 @@ where
             value |= usize::from(bit) << len;
             len += 1;
         }
-        (len != 0).then_some((value, len))
+        (len != 0).then_some(WindowInput { value, bits: len })
     }))
 }
 
@@ -230,22 +254,29 @@ fn encodings(base: &ExtendedPoint) -> [ExtendedPoint; 1 << CHUNK_BITS] {
 ///
 /// - Panics if `depth` >= [`Personalization::MERKLE_DEPTH_LIMIT`] (63), as
 ///   [`Personalization::MerkleTree`] does
-pub(crate) fn merkle_hash(depth: usize, lhs: &[u8; 32], rhs: &[u8; 32]) -> ExtendedPoint {
+pub(crate) fn merkle_hash_projective(
+    depth: usize,
+    lhs: &[u8; 32],
+    rhs: &[u8; 32],
+) -> ExtendedPoint {
     assert!(depth < Personalization::MERKLE_DEPTH_LIMIT);
-    let mut words = [0u64; INPUT_BITS.div_ceil(WORD_BITS)];
+    let mut words: InputWords = [0; INPUT_WORDS];
     words[0] = depth as u64;
     place_child(&mut words, lhs, PERSONALIZATION_BITS);
     place_child(&mut words, rhs, PERSONALIZATION_BITS + CHILD_BITS);
 
     hash_windows((0..INPUT_BITS).step_by(WINDOW_BITS).map(|at| {
         let bits = WINDOW_BITS.min(INPUT_BITS - at);
-        (window_bits(&words, at) & ((1 << bits) - 1), bits)
+        WindowInput {
+            value: window_bits(&words, at) & ((1 << bits) - 1),
+            bits,
+        }
     }))
     .into()
 }
 
 /// ORs `child`'s low [`CHILD_BITS`] little-endian bits into `words` from bit `at`
-fn place_child(words: &mut [u64], child: &[u8; 32], at: usize) {
+fn place_child(words: &mut InputWords, child: &[u8; 32], at: usize) {
     let (limbs, rest) = child.as_chunks::<{ core::mem::size_of::<u64>() }>();
     debug_assert!(rest.is_empty());
     for (i, limb) in limbs.iter().enumerate() {
@@ -268,7 +299,7 @@ fn place_child(words: &mut [u64], child: &[u8; 32], at: usize) {
 }
 
 /// The [`WINDOW_BITS`] bits of `words` from bit `at`
-fn window_bits(words: &[u64], at: usize) -> usize {
+fn window_bits(words: &InputWords, at: usize) -> usize {
     let (word, shift) = (at / WORD_BITS, at % WORD_BITS);
     let low = words[word] >> shift;
     let high = match shift + WINDOW_BITS > WORD_BITS {
@@ -286,7 +317,10 @@ mod tests {
     use rand_core::{Rng, SeedableRng};
     use rand_xorshift::XorShiftRng;
 
-    use super::{generator_tables, merkle_hash, CHILD_BITS, WINDOWS_PER_GENERATOR, WINDOW_BITS};
+    use super::{
+        generator_tables, merkle_hash_projective as merkle_hash, CHILD_BITS, WINDOWS_PER_GENERATOR,
+        WINDOW_BITS,
+    };
     use crate::{
         constants::PEDERSEN_HASH_GENERATORS,
         pedersen_hash::{reference::pedersen_hash, Personalization},
@@ -425,9 +459,11 @@ mod tests {
 
     #[test]
     fn partial_windows_omit_absent_chunks() {
-        use super::{encodings, scaled_generator, window_bases, CHUNK_BITS, WINDOW_CHUNKS};
+        use super::{chunk_bases, encodings, CHUNK_BITS, WINDOW_CHUNKS};
 
-        let bases = window_bases(&mut scaled_generator(0));
+        let mut chunk_bases = chunk_bases(0);
+        let bases: [_; WINDOW_CHUNKS] =
+            core::array::from_fn(|_| chunk_bases.next().expect("one base per chunk"));
         let table = &generator_tables(0)[0];
         for bits in 1..=WINDOW_BITS {
             let chunks = bits.div_ceil(CHUNK_BITS);
