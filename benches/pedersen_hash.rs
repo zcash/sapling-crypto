@@ -15,13 +15,13 @@
 use std::hint::black_box;
 
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
-use ff::Field;
+use ff::{Field, PrimeField};
 use incrementalmerkletree::{frontier::Frontier, Hashable, Level};
 use rand_core::{Rng, SeedableRng};
 use rand_xorshift::XorShiftRng;
 use sapling_crypto::{
     pedersen_hash::{pedersen_hash, Personalization},
-    Node,
+    Node, NOTE_COMMITMENT_TREE_DEPTH,
 };
 
 #[cfg(unix)]
@@ -34,6 +34,21 @@ fn rng() -> XorShiftRng {
         0xe5,
     ])
 }
+
+/// Merkle message: the low 255 bits of each child (the bench names add the 6
+/// personalization bits: 510 + 6 = 516)
+const MERKLE_MESSAGE_BITS: usize = 2 * bls12_381::Scalar::NUM_BITS as usize;
+
+/// Note commitment message: 64-bit value, then the 256-bit encodings of g_d and pk_d
+/// (582 with personalization)
+const NOTE_COMMITMENT_MESSAGE_BITS: usize = 64 + 2 * 256;
+
+/// Pairs in the single-level batch benchmarks: the smallest batch that `combine_pairs`
+/// may run in parallel
+const LEVEL_PAIRS: usize = 64;
+
+/// Leaves already in the frontier before each measured batch
+const PRIOR_LEAVES: usize = 257;
 
 fn bits(rng: &mut XorShiftRng, n: usize) -> Vec<bool> {
     (0..n).map(|_| !rng.next_u32().is_multiple_of(2)).collect()
@@ -58,8 +73,8 @@ fn pool_threads() -> usize {
 
 fn bench_pedersen_hash(c: &mut Criterion) {
     let rng = &mut rng();
-    let merkle = bits(rng, 510);
-    let note = bits(rng, 576);
+    let merkle = bits(rng, MERKLE_MESSAGE_BITS);
+    let note = bits(rng, NOTE_COMMITMENT_MESSAGE_BITS);
 
     let mut group = c.benchmark_group("pedersen_hash");
     group.bench_function("merkle_516", |b| {
@@ -83,15 +98,15 @@ fn bench_pedersen_hash(c: &mut Criterion) {
 
 fn bench_merkle(c: &mut Criterion) {
     let rng = &mut rng();
-    let children = nodes(rng, 128);
+    let children = nodes(rng, 2 * LEVEL_PAIRS);
     let level = Level::from(15);
 
     let mut group = c.benchmark_group("merkle");
     group.bench_function("combine", |b| {
         b.iter(|| Node::combine(level, black_box(&children[0]), black_box(&children[1])))
     });
-    group.throughput(Throughput::Elements(64));
-    group.bench_function("level_64", |b| {
+    group.throughput(Throughput::Elements(LEVEL_PAIRS as u64));
+    group.bench_function(format!("level_{LEVEL_PAIRS}"), |b| {
         b.iter(|| {
             black_box(&children)
                 .as_chunks::<2>()
@@ -101,7 +116,7 @@ fn bench_merkle(c: &mut Criterion) {
                 .collect::<Vec<_>>()
         })
     });
-    group.bench_function("combine_batch_64", |b| {
+    group.bench_function(format!("combine_batch_{LEVEL_PAIRS}"), |b| {
         b.iter(|| {
             let pairs = black_box(&children)
                 .as_chunks::<2>()
@@ -115,11 +130,12 @@ fn bench_merkle(c: &mut Criterion) {
 }
 
 fn bench_pair_batches(c: &mut Criterion) {
-    let children = nodes(&mut rng(), 2000);
+    let widths = [1, 31, 32, 33, 64, 255, 256, 257, 1000];
+    let children = nodes(&mut rng(), 2 * widths.iter().max().unwrap());
     let level = Level::from(15);
     let hook_name = format!("hook_{}_threads", pool_threads());
     let mut group = c.benchmark_group("merkle_pairs");
-    for width in [1, 31, 32, 33, 64, 255, 256, 257, 1000] {
+    for width in widths {
         let pairs = children[..2 * width].as_chunks::<2>().0;
         group.throughput(Throughput::Elements(width as u64));
         group.bench_with_input(BenchmarkId::new("scalar", width), pairs, |b, pairs| {
@@ -145,16 +161,17 @@ fn bench_pair_batches(c: &mut Criterion) {
 }
 
 fn bench_frontier(c: &mut Criterion) {
-    let children = nodes(&mut rng(), 2257);
-    let mut prior = Frontier::<Node, 32>::empty();
-    for leaf in &children[..257] {
+    let widths = [1, 32, 100, 2000];
+    let children = nodes(&mut rng(), PRIOR_LEAVES + widths.iter().max().unwrap());
+    let mut prior = Frontier::<Node, NOTE_COMMITMENT_TREE_DEPTH>::empty();
+    for leaf in &children[..PRIOR_LEAVES] {
         assert!(prior.append(*leaf));
     }
 
     let batch_name = format!("batch_{}_threads", pool_threads());
     let mut group = c.benchmark_group("frontier");
-    for width in [1, 32, 100, 2000] {
-        let leaves = &children[257..257 + width];
+    for width in widths {
+        let leaves = &children[PRIOR_LEAVES..PRIOR_LEAVES + width];
         group.throughput(Throughput::Elements(width as u64));
         group.bench_with_input(BenchmarkId::new("scalar", width), leaves, |b, leaves| {
             b.iter_batched(

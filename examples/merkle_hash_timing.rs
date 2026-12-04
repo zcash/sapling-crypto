@@ -22,6 +22,9 @@ use sapling_crypto::{
     pedersen_hash::{pedersen_hash, Personalization},
 };
 
+/// Note commitment message: 64-bit value, then the 256-bit encodings of g_d and pk_d
+const NOTE_COMMITMENT_MESSAGE_BITS: usize = 64 + 2 * 256;
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "merkle".into());
     assert!(
@@ -29,7 +32,7 @@ fn main() {
         "expected merkle, note, mixed-merkle-first or mixed-note-first"
     );
     let (lhs, rhs) = ([0x55; 32], [0xaa; 32]);
-    let note: [bool; 576] = core::array::from_fn(|i| i % 3 == 0);
+    let note: [bool; NOTE_COMMITMENT_MESSAGE_BITS] = core::array::from_fn(|i| i % 3 == 0);
     let merkle = || {
         black_box(merkle_hash(15, black_box(&lhs), black_box(&rhs)));
     };

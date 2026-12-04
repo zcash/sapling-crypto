@@ -61,8 +61,7 @@ pub mod test {
 
     use super::*;
 
-    /// Note commitment message: 64-bit value, then the 256-bit encodings of g_d and pk_d.
-    const NOTE_COMMITMENT_MESSAGE_BITS: usize = 64 + 256 + 256;
+    use windowed::NOTE_COMMITMENT_MESSAGE_BITS;
 
     pub struct TestVector<'a> {
         pub personalization: Personalization,
@@ -80,17 +79,18 @@ pub mod test {
         for v in test_vectors.iter() {
             let input_bools: Vec<bool> = v.input_bits.iter().map(|&i| i == 1).collect();
 
-            // The 6 bits prefix is handled separately
-            assert_eq!(v.personalization.get_bits(), &input_bools[..6]);
+            // The personalization prefix is handled separately
+            let prefix = Personalization::BITS;
+            assert_eq!(v.personalization.get_bits(), &input_bools[..prefix]);
 
             let expected = jubjub::ExtendedPoint::from(reference::pedersen_hash(
                 v.personalization,
-                input_bools[6..].iter().copied(),
+                input_bools[prefix..].iter().copied(),
             ))
             .to_affine();
             let p = jubjub::ExtendedPoint::from(pedersen_hash(
                 v.personalization,
-                input_bools.into_iter().skip(6),
+                input_bools.into_iter().skip(prefix),
             ))
             .to_affine();
 
@@ -105,7 +105,7 @@ pub mod test {
         use rand_core::{Rng, SeedableRng};
         use rand_xorshift::XorShiftRng;
 
-        use super::windowed::{CHILD_BITS, MAX_MESSAGE_BITS, SEGMENT_BITS, WINDOW_BITS};
+        use super::windowed::{MAX_MESSAGE_BITS, SEGMENT_BITS, WINDOW_BITS};
 
         let mut rng = XorShiftRng::from_seed([23; 16]);
         let bits: Vec<_> = (0..MAX_MESSAGE_BITS)
@@ -117,7 +117,7 @@ pub mod test {
         let boundaries = [
             WINDOW_BITS - Personalization::BITS,
             2 * WINDOW_BITS - Personalization::BITS,
-            2 * CHILD_BITS,
+            windowed::MERKLE_MESSAGE_BITS,
             NOTE_COMMITMENT_MESSAGE_BITS,
         ]
         .into_iter()

@@ -268,20 +268,19 @@ impl Hashable for Node {
 }
 
 /// Minimum target chunk size; the final chunk can contain fewer pairs.
-#[cfg(feature = "multicore")]
+#[cfg_attr(not(feature = "multicore"), allow(dead_code))]
 const MIN_PAIRS_PER_TASK: usize = 32;
 
 /// Most pairs per rayon task (more tasks than threads: balance across P- and E-cores)
-#[cfg(feature = "multicore")]
+#[cfg_attr(not(feature = "multicore"), allow(dead_code))]
 const MAX_PAIRS_PER_TASK: usize = 256;
 
 /// Batches with fewer pairs are hashed on the calling thread (two minimum-size tasks).
-#[cfg(feature = "multicore")]
+#[cfg_attr(not(feature = "multicore"), allow(dead_code))]
 const MIN_PARALLEL_PAIRS: usize = 2 * MIN_PAIRS_PER_TASK;
 
 // The threshold is written out in the `combine_pairs` docs, CHANGELOG.md and
 // tests/combine_pairs_pool.rs; update them together with this value.
-#[cfg(feature = "multicore")]
 const _: () = assert!(MIN_PARALLEL_PAIRS == 64, "update the documented threshold");
 
 impl From<Node> for bls12_381::Scalar {
@@ -331,16 +330,58 @@ mod tests {
     use rand_core::SeedableRng;
     use rand_xorshift::XorShiftRng;
 
-    use super::{merkle_hash, Anchor, Node, NOTE_COMMITMENT_TREE_DEPTH};
+    use super::{
+        merkle_hash, Anchor, Node, MAX_PAIRS_PER_TASK, MIN_PAIRS_PER_TASK, MIN_PARALLEL_PAIRS,
+        NOTE_COMMITMENT_TREE_DEPTH,
+    };
+    use crate::pedersen_hash::Personalization;
+    use group::ff::PrimeField;
+
+    const BYTE_BITS: usize = u8::BITS as usize;
+
+    /// Low bits of each child that the Merkle hash reads
+    const CHILD_BITS: usize = bls12_381::Scalar::NUM_BITS as usize;
+
+    /// A batch that spans several tasks of the largest size and is not a multiple of any
+    /// task size
+    const WIDE_BATCH: usize = 1000;
+    const _: () = assert!(WIDE_BATCH > 2 * MAX_PAIRS_PER_TASK);
+
+    /// First, middle and last Merkle depth
+    fn sample_depths() -> [usize; 3] {
+        let last = Personalization::MERKLE_DEPTH_LIMIT - 1;
+        [0, last / 2, last]
+    }
+
+    /// Widths on either side of every task-size boundary of `combine_pairs`, up to `max`
+    fn boundary_widths(max: usize) -> Vec<usize> {
+        let boundaries = [
+            MIN_PAIRS_PER_TASK,
+            MIN_PARALLEL_PAIRS,
+            MAX_PAIRS_PER_TASK,
+            2 * MAX_PAIRS_PER_TASK,
+        ];
+        [0, 1, 2, 3]
+            .into_iter()
+            .chain(boundaries.into_iter().flat_map(|b| [b - 1, b, b + 1]))
+            .chain([WIDE_BATCH])
+            .filter(|&width| width <= max)
+            .collect()
+    }
+
+    /// Flips the bit at index [`CHILD_BITS`], which the hash ignores
+    fn flip_ignored_bit(child: &mut [u8; 32]) {
+        child[CHILD_BITS / BYTE_BITS] ^= 1 << (CHILD_BITS % BYTE_BITS);
+    }
 
     #[test]
     fn public_merkle_hash_matches_reference_for_arbitrary_child_bytes() {
-        use crate::pedersen_hash::{reference::pedersen_hash, Personalization};
-        use group::{ff::PrimeField, Curve};
+        use crate::pedersen_hash::reference::pedersen_hash;
+        use group::Curve;
 
         let mut high_bit = [0; 32];
-        high_bit[31] = 0x80;
-        for depth in [0, 31, 62] {
+        flip_ignored_bit(&mut high_bit);
+        for depth in sample_depths() {
             for (mut lhs, mut rhs) in [
                 ([0; 32], [0; 32]),
                 ([0xff; 32], [0xff; 32]),
@@ -349,8 +390,8 @@ mod tests {
                 ([0x55; 32], [0xaa; 32]),
             ] {
                 let bits = |child: [u8; 32]| {
-                    (0..bls12_381::Scalar::NUM_BITS as usize)
-                        .map(move |bit| (child[bit / 8] >> (bit % 8)) & 1 != 0)
+                    (0..CHILD_BITS)
+                        .map(move |bit| (child[bit / BYTE_BITS] >> (bit % BYTE_BITS)) & 1 != 0)
                 };
                 let expected = jubjub::ExtendedPoint::from(pedersen_hash(
                     Personalization::MerkleTree(depth),
@@ -360,9 +401,9 @@ mod tests {
                 .get_u()
                 .to_bytes();
                 assert_eq!(merkle_hash(depth, &lhs, &rhs), expected);
-                lhs[31] ^= 0x80;
+                flip_ignored_bit(&mut lhs);
                 assert_eq!(merkle_hash(depth, &lhs, &rhs), expected);
-                rhs[31] ^= 0x80;
+                flip_ignored_bit(&mut rhs);
                 assert_eq!(merkle_hash(depth, &lhs, &rhs), expected);
             }
         }
@@ -371,13 +412,13 @@ mod tests {
     #[test]
     fn combine_batch_matches_combine_at_every_level_and_width() {
         let rng = &mut XorShiftRng::from_seed([5; 16]);
-        let pairs: Vec<(Node, Node)> = (0..65)
+        let pairs: Vec<(Node, Node)> = (0..=MIN_PARALLEL_PAIRS)
             .map(|_| (Node::random(rng), Node::random(rng)))
             .collect();
 
         for level in 0..NOTE_COMMITMENT_TREE_DEPTH {
             let level = Level::from(level);
-            for width in [0, 1, 2, 3, 31, 32, 33, 64, 65] {
+            for width in boundary_widths(pairs.len()) {
                 let expected: Vec<Node> = pairs[..width]
                     .iter()
                     .map(|(lhs, rhs)| Node::combine(level, lhs, rhs))
@@ -396,14 +437,12 @@ mod tests {
 
     fn check_pair_batches() {
         let rng = &mut XorShiftRng::from_seed([9; 16]);
-        let pairs: Vec<_> = (0..1000)
+        let pairs: Vec<_> = (0..WIDE_BATCH)
             .map(|_| (Node::random(rng), Node::random(rng)))
             .collect();
 
-        for level in [0, 31, 62].map(Level::from) {
-            for width in [
-                0, 1, 2, 3, 31, 32, 33, 63, 64, 65, 255, 256, 257, 511, 512, 513, 1000,
-            ] {
+        for level in sample_depths().map(|depth| Level::from(depth as u8)) {
+            for width in boundary_widths(pairs.len()) {
                 check_combine_pairs(level, &pairs[..width]);
             }
         }
@@ -434,11 +473,18 @@ mod tests {
         use core::cell::Cell;
 
         let rng = &mut XorShiftRng::from_seed([11; 16]);
-        let pairs: Vec<_> = (0..1000)
+        let pairs: Vec<_> = (0..WIDE_BATCH)
             .map(|_| (Node::random(rng), Node::random(rng)))
             .collect();
         let level = Level::from(15);
-        for width in [0, 1, 33, 63, 1000] {
+        // Empty, one pair, two serial batches (the largest one last), and a parallel one
+        for width in [
+            0,
+            1,
+            MIN_PAIRS_PER_TASK + 1,
+            MIN_PARALLEL_PAIRS - 1,
+            WIDE_BATCH,
+        ] {
             let expected: Vec<_> = pairs[..width]
                 .iter()
                 .map(|(lhs, rhs)| Node::combine(level, lhs, rhs))
@@ -474,8 +520,15 @@ mod tests {
         use core::convert::Infallible;
 
         let rng = &mut XorShiftRng::from_seed([13; 16]);
-        let leaves: Vec<_> = (0..1024).map(|_| Node::random(rng)).collect();
-        for start in [0, 1, 2, 3, 31, 32, 33, 255, 256, 257] {
+        // Two leaves per pair at the bottom level, so probe twice the pair boundaries
+        let starts: Vec<usize> = boundary_widths(MAX_PAIRS_PER_TASK + 1);
+        let widths: Vec<usize> = boundary_widths(2 * MIN_PARALLEL_PAIRS + 1)
+            .into_iter()
+            .chain([2 * MAX_PAIRS_PER_TASK + 1])
+            .collect();
+        let total = starts.iter().max().unwrap() + widths.iter().sum::<usize>();
+        let leaves: Vec<_> = (0..total).map(|_| Node::random(rng)).collect();
+        for &start in &starts {
             let mut expected = Frontier::<Node, NOTE_COMMITMENT_TREE_DEPTH>::empty();
             for leaf in &leaves[..start] {
                 assert!(expected.append(*leaf));
@@ -483,7 +536,7 @@ mod tests {
             let mut batched = expected.clone();
             let mut visiting = expected.clone();
             let mut offset = start;
-            for width in [0, 1, 2, 31, 32, 33, 64, 65, 257] {
+            for &width in &widths {
                 let batch = &leaves[offset..offset + width];
                 for leaf in batch {
                     assert!(expected.append(*leaf));
@@ -510,15 +563,18 @@ mod tests {
 
     #[test]
     fn frontier_rejects_oversized_batches_without_changing_the_root() {
-        let mut frontier = Frontier::<Node, 4>::empty();
-        assert!(frontier.append_batch(&[Node::empty_leaf(); 15]));
+        const DEPTH: u8 = 4;
+        const CAPACITY: usize = 1 << DEPTH;
+        let mut frontier = Frontier::<Node, DEPTH>::empty();
+        assert!(frontier.append_batch(&[Node::empty_leaf(); CAPACITY - 1]));
         let before = frontier.clone();
         let root = frontier.root();
+        // One leaf fits, two do not
         assert!(!frontier.append_batch(&[Node::empty_leaf(); 2]));
         assert_eq!(frontier, before);
         assert_eq!(frontier.root(), root);
         assert!(frontier.append_batch(&[Node::empty_leaf()]));
-        assert_eq!(frontier.root(), Node::empty_root(Level::from(4)));
+        assert_eq!(frontier.root(), Node::empty_root(Level::from(DEPTH)));
     }
 
     /// Published Sapling empty root (zcashd's `3e49b5f9…c2fb`, byte-reversed here)

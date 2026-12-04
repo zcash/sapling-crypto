@@ -65,6 +65,14 @@ pub(super) const SEGMENT_BITS: usize = PEDERSEN_HASH_CHUNKS_PER_GENERATOR * CHUN
 pub(super) const MAX_MESSAGE_BITS: usize =
     PEDERSEN_HASH_GENERATORS.len() * SEGMENT_BITS - PERSONALIZATION_BITS;
 
+/// Merkle message: the low [`CHILD_BITS`] of each child
+#[cfg(test)]
+pub(super) const MERKLE_MESSAGE_BITS: usize = 2 * CHILD_BITS;
+
+/// Note commitment message: the 64-bit value, then the 256-bit encodings of g_d and pk_d
+#[cfg(test)]
+pub(super) const NOTE_COMMITMENT_MESSAGE_BITS: usize = 64 + 2 * 256;
+
 const _: () = assert!(
     PEDERSEN_HASH_CHUNKS_PER_GENERATOR % WINDOW_CHUNKS == 0,
     "windows do not cross generator boundaries"
@@ -284,6 +292,13 @@ mod tests {
         pedersen_hash::{reference::pedersen_hash, Personalization},
     };
 
+    const BYTE_BITS: usize = u8::BITS as usize;
+
+    /// Flips the bit at index [`CHILD_BITS`], which the hash ignores
+    fn flip_ignored_bit(child: &mut [u8; 32]) {
+        child[CHILD_BITS / BYTE_BITS] ^= 1 << (CHILD_BITS % BYTE_BITS);
+    }
+
     /// Every depth that `Personalization::MerkleTree` accepts
     const DEPTHS: core::ops::Range<usize> = 0..Personalization::MERKLE_DEPTH_LIMIT;
 
@@ -315,8 +330,9 @@ mod tests {
 
     /// Reference packs bit by bit through the unwindowed hash
     fn reference(depth: usize, lhs: &[u8; 32], rhs: &[u8; 32]) -> ExtendedPoint {
-        let bits =
-            |child: [u8; 32]| (0..CHILD_BITS).map(move |at| (child[at / 8] >> (at % 8)) & 1 == 1);
+        let bits = |child: [u8; 32]| {
+            (0..CHILD_BITS).map(move |at| (child[at / BYTE_BITS] >> (at % BYTE_BITS)) & 1 == 1)
+        };
         pedersen_hash(
             Personalization::MerkleTree(depth),
             bits(*lhs).chain(bits(*rhs)),
@@ -356,9 +372,9 @@ mod tests {
     #[test]
     fn merkle_hash_matches_reference_for_each_child_bit() {
         for depth in [DEPTHS.start, DEPTHS.end / 2, DEPTHS.end - 1] {
-            for bit in 0..256 {
+            for bit in 0..32 * BYTE_BITS {
                 let mut child = [0; 32];
-                child[bit / 8] = 1 << (bit % 8);
+                child[bit / BYTE_BITS] = 1 << (bit % BYTE_BITS);
                 for (lhs, rhs) in [(child, [0; 32]), ([0; 32], child)] {
                     assert_eq!(
                         merkle_hash(depth, &lhs, &rhs),
@@ -380,9 +396,9 @@ mod tests {
                 rng.fill_bytes(&mut rhs);
                 let expected = reference(depth, &lhs, &rhs);
                 assert_eq!(merkle_hash(depth, &lhs, &rhs), expected);
-                lhs[31] ^= 0x80;
+                flip_ignored_bit(&mut lhs);
                 assert_eq!(merkle_hash(depth, &lhs, &rhs), expected);
-                rhs[31] ^= 0x80;
+                flip_ignored_bit(&mut rhs);
                 assert_eq!(merkle_hash(depth, &lhs, &rhs), expected);
             }
         }
@@ -456,21 +472,35 @@ mod tests {
             return;
         }
 
-        assert_eq!(INITIALIZED_GENERATORS.load(Ordering::Relaxed), 0);
+        use super::{MERKLE_MESSAGE_BITS, NOTE_COMMITMENT_MESSAGE_BITS, SEGMENT_BITS};
+
+        // Bitmask of the generators a message of this many bits reaches
+        let reached = |message_bits: usize| {
+            (1 << (Personalization::BITS + message_bits).div_ceil(SEGMENT_BITS)) - 1
+        };
+        let initialized = || INITIALIZED_GENERATORS.load(Ordering::Relaxed);
+
+        assert_eq!(initialized(), 0);
         let expected = merkle_hash(15, &[0; 32], &[0; 32]);
-        assert_eq!(INITIALIZED_GENERATORS.load(Ordering::Relaxed), 0b000111);
-        let actual = pedersen_hash(Personalization::MerkleTree(15), [false; 510]);
+        assert_eq!(initialized(), reached(MERKLE_MESSAGE_BITS));
+        let actual = pedersen_hash(
+            Personalization::MerkleTree(15),
+            [false; MERKLE_MESSAGE_BITS],
+        );
         assert_eq!(ExtendedPoint::from(actual), expected);
-        assert_eq!(INITIALIZED_GENERATORS.load(Ordering::Relaxed), 0b000111);
-        pedersen_hash(Personalization::NoteCommitment, [false; 576]);
-        assert_eq!(INITIALIZED_GENERATORS.load(Ordering::Relaxed), 0b001111);
+        assert_eq!(initialized(), reached(MERKLE_MESSAGE_BITS));
+        pedersen_hash(
+            Personalization::NoteCommitment,
+            [false; NOTE_COMMITMENT_MESSAGE_BITS],
+        );
+        assert_eq!(initialized(), reached(NOTE_COMMITMENT_MESSAGE_BITS));
         merkle_hash(0, &[0; 32], &[0; 32]);
-        assert_eq!(INITIALIZED_GENERATORS.load(Ordering::Relaxed), 0b001111);
+        assert_eq!(initialized(), reached(NOTE_COMMITMENT_MESSAGE_BITS));
         pedersen_hash(
             Personalization::NoteCommitment,
             [false; super::MAX_MESSAGE_BITS],
         );
-        assert_eq!(INITIALIZED_GENERATORS.load(Ordering::Relaxed), 0b111111);
+        assert_eq!(initialized(), (1 << PEDERSEN_HASH_GENERATORS.len()) - 1);
     }
 
     #[test]
