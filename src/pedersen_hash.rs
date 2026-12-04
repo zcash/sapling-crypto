@@ -56,12 +56,19 @@ where
 
 #[cfg(test)]
 pub mod test {
-    use alloc::string::ToString;
+    use alloc::{rc::Rc, string::ToString};
+    use core::cell::Cell;
     use group::Curve;
+    use rand_core::{Rng, SeedableRng};
+    use rand_xorshift::XorShiftRng;
 
     use super::*;
 
-    use windowed::NOTE_COMMITMENT_MESSAGE_BITS;
+    use crate::constants::PEDERSEN_HASH_GENERATORS;
+    use windowed::{
+        MAX_MESSAGE_BITS, MERKLE_MESSAGE_BITS, NOTE_COMMITMENT_MESSAGE_BITS, SEGMENT_BITS,
+        WINDOW_BITS,
+    };
 
     pub struct TestVector<'a> {
         pub personalization: Personalization,
@@ -102,22 +109,17 @@ pub mod test {
 
     #[test]
     fn matches_scalar_reference_at_every_input_length() {
-        use rand_core::{Rng, SeedableRng};
-        use rand_xorshift::XorShiftRng;
-
-        use super::windowed::{MAX_MESSAGE_BITS, SEGMENT_BITS, WINDOW_BITS};
-
         let mut rng = XorShiftRng::from_seed([23; 16]);
         let bits: Vec<_> = (0..MAX_MESSAGE_BITS)
             .map(|_| rng.next_u32() & 1 != 0)
             .collect();
         // Message lengths where a window, a generator segment or a real input ends. Each
         // boundary is measured after the personalization bits, which share the first window.
-        let generators = crate::constants::PEDERSEN_HASH_GENERATORS.len();
+        let generators = PEDERSEN_HASH_GENERATORS.len();
         let boundaries = [
             WINDOW_BITS - Personalization::BITS,
             2 * WINDOW_BITS - Personalization::BITS,
-            windowed::MERKLE_MESSAGE_BITS,
+            MERKLE_MESSAGE_BITS,
             NOTE_COMMITMENT_MESSAGE_BITS,
         ]
         .into_iter()
@@ -155,9 +157,6 @@ pub mod test {
 
     #[test]
     fn consumes_non_send_unknown_length_input_once() {
-        use alloc::rc::Rc;
-        use core::cell::Cell;
-
         let reads = Rc::new(Cell::new(0));
         let mut source = [true; NOTE_COMMITMENT_MESSAGE_BITS].into_iter();
         let bits = core::iter::from_fn(|| source.next()).inspect(|_| {
@@ -179,7 +178,7 @@ pub mod test {
     fn rejects_input_beyond_generator_capacity() {
         pedersen_hash(
             Personalization::NoteCommitment,
-            [false; windowed::MAX_MESSAGE_BITS + 1],
+            [false; MAX_MESSAGE_BITS + 1],
         );
     }
 }
