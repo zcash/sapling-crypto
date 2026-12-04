@@ -170,13 +170,53 @@ impl Hashable for Node {
 
     /// Hashes pairs with [`Node::combine_batch`].
     ///
-    /// With `multicore` (enabled by default), wide batches use the current rayon pool,
-    /// initializing the global pool if called outside a rayon worker. Batches with fewer
-    /// than 64 pairs do not access rayon. Without that feature, all batches are serial.
+    /// Callers rarely invoke this directly. The batch methods of
+    /// [`incrementalmerkletree::frontier`] (for example `Frontier::append_batch` and
+    /// `Frontier::append_batch_visiting`) call it once per tree level, so everything below
+    /// also applies to them.
     ///
-    /// With `multicore`, a caller that runs on a rayon worker thread must not
-    /// hold a lock that another task of the same pool can take. The worker can run such a
-    /// task while it waits for a wide batch, and that task would wait for the lock forever.
+    /// # Threading (`multicore` feature, enabled by default)
+    ///
+    /// - A batch with fewer than 64 pairs is hashed on the calling thread and never touches
+    ///   rayon.
+    /// - A batch with 64 or more pairs is split into chunks and hashed on the *current*
+    ///   rayon pool: the pool of the worker thread that calls this, or else the global
+    ///   pool.
+    /// - If the caller is not on a rayon worker thread and the global pool does not exist
+    ///   yet, this call creates it, with rayon's default configuration (one thread per
+    ///   logical CPU unless `RAYON_NUM_THREADS` says otherwise). The pool then lives for
+    ///   the rest of the process, and a later `ThreadPoolBuilder::build_global` fails.
+    ///
+    /// To control which threads do the hashing:
+    ///
+    /// - Run the call inside `rayon::ThreadPool::install` to use a specific pool.
+    /// - Call `rayon::ThreadPoolBuilder::build_global` before the first wide batch to
+    ///   configure the global pool.
+    /// - Disable the `multicore` feature to hash every batch on the calling thread.
+    ///
+    /// Without `multicore`, every batch is hashed on the calling thread and rayon is not
+    /// linked.
+    ///
+    /// # Deadlock hazard
+    ///
+    /// With `multicore`, a caller running on a rayon worker thread must not hold a lock
+    /// (for example a `Mutex` guarding a database connection or a wallet) while it calls
+    /// this function or a frontier batch method, if any other task in the same pool may
+    /// try to take that lock. The sequence that deadlocks:
+    ///
+    /// 1. Task A, on a worker of pool P, takes lock L and starts a wide batch.
+    /// 2. While waiting for the chunks to finish, the worker does not block: rayon makes it
+    ///    run other queued tasks of P, which can include task B.
+    /// 3. Task B tries to take L, which A holds. B blocks the worker, so A never resumes
+    ///    and never releases L.
+    ///
+    /// Switching to another pool with `ThreadPool::install` does not remove this hazard:
+    /// while waiting for that pool, the calling worker can still run queued tasks from its
+    /// original pool that try to take the lock.
+    ///
+    /// To avoid it, release the lock before the batch call, call from a thread that is not
+    /// a rayon worker, or call [`Node::combine_batch`] directly without wrapping it in
+    /// `ThreadPool::install`. Callers that are not on a rayon worker thread are not affected.
     ///
     /// # Panics
     ///

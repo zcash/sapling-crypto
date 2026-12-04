@@ -360,7 +360,9 @@ mod tests {
         }
     }
 
+    // Re-runs the test binary in a child process, which Miri cannot do.
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn tables_are_shared_and_initialized_per_generator() {
         extern crate std;
         use super::INITIALIZED_GENERATORS;
