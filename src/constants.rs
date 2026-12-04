@@ -238,6 +238,10 @@ pub const PEDERSEN_HASH_EXP_WINDOW_SIZE: u32 = 8;
 
 lazy_static! {
     /// The exp table for [`PEDERSEN_HASH_GENERATORS`].
+    ///
+    /// Available for downstream users; [`crate::pedersen_hash::pedersen_hash`] and
+    /// Merkle hashing use shared window tables instead. Accessing this value
+    /// initializes an additional, independent table set.
     pub static ref PEDERSEN_HASH_EXP_TABLE: Vec<Vec<Vec<SubgroupPoint>>> =
         generate_pedersen_hash_exp_table();
 }
