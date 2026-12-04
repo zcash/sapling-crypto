@@ -311,19 +311,24 @@ fn window_bits(words: &InputWords, at: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use core::mem::size_of;
-    use group::Curve;
+    // The initialization test re-runs the test binary, which needs `std`.
+    extern crate std;
+
+    use core::{mem::size_of, sync::atomic::Ordering};
+    use group::{cofactor::CofactorGroup, Curve};
     use jubjub::{AffineNielsPoint, ExtendedPoint};
     use rand_core::{Rng, SeedableRng};
     use rand_xorshift::XorShiftRng;
 
     use super::{
-        generator_tables, merkle_hash_projective as merkle_hash, CHILD_BITS, WINDOWS_PER_GENERATOR,
-        WINDOW_BITS,
+        chunk_bases, encodings, generator_tables, merkle_hash_projective as merkle_hash,
+        CHILD_BITS, CHUNK_BITS, INITIALIZED_GENERATORS, MERKLE_MESSAGE_BITS,
+        NOTE_COMMITMENT_MESSAGE_BITS, SEGMENT_BITS, WINDOWS_PER_GENERATOR, WINDOW_BITS,
+        WINDOW_CHUNKS,
     };
     use crate::{
         constants::PEDERSEN_HASH_GENERATORS,
-        pedersen_hash::{reference::pedersen_hash, Personalization},
+        pedersen_hash::{pedersen_hash, reference, Personalization},
     };
 
     const BYTE_BITS: usize = u8::BITS as usize;
@@ -338,8 +343,6 @@ mod tests {
 
     #[test]
     fn cofactor_matches_clear_cofactor() {
-        use group::cofactor::CofactorGroup;
-
         for (generator, expected) in PEDERSEN_HASH_GENERATORS.iter().enumerate() {
             assert_eq!(
                 super::scaled_generator(generator).clear_cofactor(),
@@ -367,7 +370,7 @@ mod tests {
         let bits = |child: [u8; 32]| {
             (0..CHILD_BITS).map(move |at| (child[at / BYTE_BITS] >> (at % BYTE_BITS)) & 1 == 1)
         };
-        pedersen_hash(
+        reference::pedersen_hash(
             Personalization::MerkleTree(depth),
             bits(*lhs).chain(bits(*rhs)),
         )
@@ -459,8 +462,6 @@ mod tests {
 
     #[test]
     fn partial_windows_omit_absent_chunks() {
-        use super::{chunk_bases, encodings, CHUNK_BITS, WINDOW_CHUNKS};
-
         let mut chunk_bases = chunk_bases(0);
         let bases: [_; WINDOW_CHUNKS] =
             core::array::from_fn(|_| chunk_bases.next().expect("one base per chunk"));
@@ -488,11 +489,6 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn tables_are_shared_and_initialized_per_generator() {
-        extern crate std;
-        use super::INITIALIZED_GENERATORS;
-        use crate::pedersen_hash::pedersen_hash;
-        use core::sync::atomic::Ordering;
-
         const CHILD: &str = "SAPLING_TABLE_INITIALIZATION_TEST";
         if std::env::var_os(CHILD).is_none() {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -507,8 +503,6 @@ mod tests {
             assert!(status.success());
             return;
         }
-
-        use super::{MERKLE_MESSAGE_BITS, NOTE_COMMITMENT_MESSAGE_BITS, SEGMENT_BITS};
 
         // Bitmask of the generators a message of this many bits reaches
         let reached = |message_bits: usize| {

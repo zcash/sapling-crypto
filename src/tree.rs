@@ -8,6 +8,9 @@ use core::fmt;
 
 use super::{note::ExtractedNoteCommitment, pedersen_hash::windowed};
 
+#[cfg(feature = "multicore")]
+use rayon::prelude::*;
+
 pub const NOTE_COMMITMENT_TREE_DEPTH: u8 = 32;
 pub type CommitmentTree =
     incrementalmerkletree::frontier::CommitmentTree<Node, NOTE_COMMITMENT_TREE_DEPTH>;
@@ -234,7 +237,6 @@ impl Hashable for Node {
     {
         #[cfg(feature = "multicore")]
         {
-            use rayon::prelude::*;
             let pairs = pairs.into_iter();
             if pairs
                 .size_hint()
@@ -327,7 +329,9 @@ pub(super) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
+    use alloc::{rc::Rc, vec::Vec};
+    use core::{cell::Cell, convert::Infallible};
+    use group::Curve;
     use incrementalmerkletree::{
         frontier::Frontier, testing::check_combine_pairs, Hashable, Level,
     };
@@ -338,7 +342,7 @@ mod tests {
         merkle_hash, Anchor, Node, MAX_PAIRS_PER_TASK, MIN_PAIRS_PER_TASK, MIN_PARALLEL_PAIRS,
         NOTE_COMMITMENT_TREE_DEPTH,
     };
-    use crate::pedersen_hash::Personalization;
+    use crate::pedersen_hash::{reference, Personalization};
     use group::ff::PrimeField;
 
     const BYTE_BITS: usize = u8::BITS as usize;
@@ -380,9 +384,6 @@ mod tests {
 
     #[test]
     fn public_merkle_hash_matches_reference_for_arbitrary_child_bytes() {
-        use crate::pedersen_hash::reference::pedersen_hash;
-        use group::Curve;
-
         let mut high_bit = [0; 32];
         flip_ignored_bit(&mut high_bit);
         for depth in sample_depths() {
@@ -397,7 +398,7 @@ mod tests {
                     (0..CHILD_BITS)
                         .map(move |bit| (child[bit / BYTE_BITS] >> (bit % BYTE_BITS)) & 1 != 0)
                 };
-                let expected = jubjub::ExtendedPoint::from(pedersen_hash(
+                let expected = jubjub::ExtendedPoint::from(reference::pedersen_hash(
                     Personalization::MerkleTree(depth),
                     bits(lhs).chain(bits(rhs)),
                 ))
@@ -473,9 +474,6 @@ mod tests {
     }
 
     fn check_non_send_iterators() {
-        use alloc::rc::Rc;
-        use core::cell::Cell;
-
         let rng = &mut XorShiftRng::from_seed([11; 16]);
         let pairs: Vec<_> = (0..WIDE_BATCH)
             .map(|_| (Node::random(rng), Node::random(rng)))
@@ -521,8 +519,6 @@ mod tests {
 
     #[test]
     fn frontier_batch_appends_match_per_leaf_appends() {
-        use core::convert::Infallible;
-
         let rng = &mut XorShiftRng::from_seed([13; 16]);
         // Two leaves per pair at the bottom level, so probe twice the pair boundaries
         let starts: Vec<usize> = boundary_widths(MAX_PAIRS_PER_TASK + 1);
