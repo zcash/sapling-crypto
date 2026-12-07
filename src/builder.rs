@@ -142,6 +142,13 @@ pub enum Error {
     MissingSpendingKey,
     /// [`Builder::build_for_pczt`] requires [`Zip212Enforcement::On`].
     PcztRequiresZip212,
+    /// The bundle's anchor is deferred to proving time: spends must be added without a
+    /// witness ([`Builder::add_spend_unwitnessed`]), and the bundle can only be built for
+    /// a PCZT ([`Builder::build_for_pczt`]).
+    AnchorDeferred,
+    /// The bundle's anchor is fixed at build time, so a spend must carry its witness
+    /// ([`Builder::add_spend`]).
+    WitnessRequired,
     SpendProof,
     /// The bundle being constructed violated the construction rules for the requested bundle type.
     BundleTypeNotSatisfiable,
@@ -169,6 +176,14 @@ impl fmt::Display for Error {
             Error::PcztRequiresZip212 => {
                 write!(f, "PCZTs require that ZIP 212 is enforced for outputs")
             }
+            Error::AnchorDeferred => write!(
+                f,
+                "The bundle's anchor is deferred to proving time, so it requires unwitnessed spends and a PCZT build"
+            ),
+            Error::WitnessRequired => write!(
+                f,
+                "The bundle's anchor is fixed, so spends must carry their Merkle witness"
+            ),
             Error::SpendProof => write!(f, "Failed to create Sapling spend proof"),
             Error::BundleTypeNotSatisfiable => {
                 f.write_str("Bundle structure did not conform to requested bundle type.")
@@ -186,7 +201,10 @@ impl std::error::Error for Error {}
 pub struct SpendInfo {
     fvk: FullViewingKey,
     note: Note,
-    merkle_path: MerklePath,
+    /// The note's position in the note commitment tree, which its nullifier commits to.
+    position: Position,
+    /// The note's Merkle witness, or `None` if it is deferred to proving time (ZIP 374).
+    witness: Option<MerklePath>,
     dummy_expsk: Option<ExpandedSpendingKey>,
 }
 
@@ -196,7 +214,24 @@ impl SpendInfo {
         Self {
             fvk,
             note,
-            merkle_path,
+            position: merkle_path.position(),
+            witness: Some(merkle_path),
+            dummy_expsk: None,
+        }
+    }
+
+    /// Constructs a spend whose Merkle witness is deferred to proving time ([ZIP 374]):
+    /// it carries the note's `position`, which its nullifier commits to, but no witness,
+    /// so it may only be added to a bundle whose anchor is deferred (see
+    /// [`Builder::new_with_anchor_deferred`]).
+    ///
+    /// [ZIP 374]: https://zips.z.cash/zip-0374
+    fn unwitnessed(fvk: FullViewingKey, note: Note, position: Position) -> Self {
+        Self {
+            fvk,
+            note,
+            position,
+            witness: None,
             dummy_expsk: None,
         }
     }
@@ -222,17 +257,23 @@ impl SpendInfo {
         SpendInfo {
             fvk: FullViewingKey::from_expanded_spending_key(&sk),
             note,
-            merkle_path,
+            position: merkle_path.position(),
+            witness: Some(merkle_path),
             dummy_expsk: Some(sk),
         }
     }
 
+    /// Whether this spend's witness roots to `anchor`. A zero-valued note, whose anchor the
+    /// Spend circuit does not constrain, always matches, as does a spend whose witness is
+    /// deferred: its consistency with the anchor is checked once both are installed.
     fn has_matching_anchor(&self, anchor: &Anchor) -> bool {
-        if self.note.value() == NoteValue::ZERO {
-            true
-        } else {
-            let node = Node::from_cmu(&self.note.cmu());
-            &Anchor::from(self.merkle_path.root(node)) == anchor
+        match &self.witness {
+            _ if self.note.value() == NoteValue::ZERO => true,
+            None => true,
+            Some(witness) => {
+                let node = Node::from_cmu(&self.note.cmu());
+                &Anchor::from(witness.root(node)) == anchor
+            }
         }
     }
 
@@ -240,7 +281,8 @@ impl SpendInfo {
         PreparedSpendInfo {
             fvk: self.fvk,
             note: self.note,
-            merkle_path: self.merkle_path,
+            position: self.position,
+            witness: self.witness,
             rcv: ValueCommitTrapdoor::random(rng),
             dummy_expsk: self.dummy_expsk,
         }
@@ -251,7 +293,8 @@ impl SpendInfo {
 struct PreparedSpendInfo {
     fvk: FullViewingKey,
     note: Note,
-    merkle_path: MerklePath,
+    position: Position,
+    witness: Option<MerklePath>,
     rcv: ValueCommitTrapdoor,
     dummy_expsk: Option<ExpandedSpendingKey>,
 }
@@ -275,9 +318,7 @@ impl PreparedSpendInfo {
         // This is the result of the re-randomization, we compute it for the caller
         let rk = ak.randomize(&alpha);
 
-        let nullifier = self
-            .note
-            .nf(self.fvk.vk.nk(), u64::from(self.merkle_path.position()));
+        let nullifier = self.note.nf(self.fvk.vk.nk(), u64::from(self.position));
 
         (cv, nullifier, rk, alpha)
     }
@@ -298,11 +339,12 @@ impl PreparedSpendInfo {
             return Err(Error::WrongSpendingKey);
         }
 
+        let merkle_path = self.witness.clone().ok_or(Error::AnchorDeferred)?;
         let (cv, nullifier, rk, alpha) = self.build_inner(rng);
 
         // Construct the value commitment.
         let node = Node::from_cmu(&self.note.cmu());
-        let anchor = *self.merkle_path.root(node).inner();
+        let anchor = *merkle_path.root(node).inner();
 
         let ak = self.fvk.vk.ak().clone();
 
@@ -314,7 +356,7 @@ impl PreparedSpendInfo {
             alpha,
             self.rcv,
             anchor,
-            self.merkle_path.clone(),
+            merkle_path,
         )
         .ok_or(Error::SpendProof)?;
 
@@ -348,7 +390,7 @@ impl PreparedSpendInfo {
                 .dummy_expsk
                 .as_ref()
                 .map(|expsk| expsk.proof_generation_key()),
-            witness: Some(self.merkle_path),
+            witness: self.witness,
             alpha: Some(alpha),
             zip32_derivation: None,
             dummy_ask: self.dummy_expsk.map(|expsk| expsk.ask().clone()),
@@ -568,6 +610,18 @@ impl SaplingMetadata {
     }
 }
 
+/// The anchor of the bundle a [`Builder`] constructs.
+#[derive(Clone, Copy, Debug)]
+enum BuilderAnchor {
+    /// Fixed at build time: every spend's witness must root to it.
+    Fixed(Anchor),
+    /// Deferred to proving time ([ZIP 374]): spends carry no witness, and the anchor and
+    /// witnesses are installed through the PCZT Updater role.
+    ///
+    /// [ZIP 374]: https://zips.z.cash/zip-0374
+    Deferred,
+}
+
 /// A mutable builder type for constructing Sapling bundles.
 pub struct Builder {
     value_balance: ValueSum,
@@ -575,7 +629,7 @@ pub struct Builder {
     outputs: Vec<OutputInfo>,
     zip212_enforcement: Zip212Enforcement,
     bundle_type: BundleType,
-    anchor: Anchor,
+    anchor: BuilderAnchor,
 }
 
 impl Builder {
@@ -590,7 +644,40 @@ impl Builder {
             outputs: vec![],
             zip212_enforcement,
             bundle_type,
-            anchor,
+            anchor: BuilderAnchor::Fixed(anchor),
+        }
+    }
+
+    /// Constructs a new empty builder whose bundle anchor, and with it every spend's Merkle
+    /// witness, is deferred to proving time, per [ZIP 374].
+    ///
+    /// Spends are added without witnesses through [`Self::add_spend_unwitnessed`], and only
+    /// [`Self::build_for_pczt`] can build the bundle: its PCZT carries the empty-tree root
+    /// as a placeholder anchor and reports the deferral
+    /// ([`crate::pczt::Bundle::anchor_deferred`]), and the real anchor and witnesses are
+    /// installed through the PCZT Updater role after signing and before proving.
+    ///
+    /// Deferral is sound only for a transaction format whose txid digest excludes the
+    /// Sapling anchor (the V6 format), since a signature otherwise commits to it; the
+    /// caller is responsible for building the bundle into such a transaction.
+    ///
+    /// [ZIP 374]: https://zips.z.cash/zip-0374
+    pub fn new_with_anchor_deferred(
+        zip212_enforcement: Zip212Enforcement,
+        bundle_type: BundleType,
+    ) -> Self {
+        Builder {
+            anchor: BuilderAnchor::Deferred,
+            ..Self::new(zip212_enforcement, bundle_type, Anchor::empty_tree())
+        }
+    }
+
+    /// The anchor the built bundle carries: the fixed anchor, or the empty-tree root as a
+    /// placeholder for a deferred one.
+    fn bundle_anchor(&self) -> Anchor {
+        match self.anchor {
+            BuilderAnchor::Fixed(anchor) => anchor,
+            BuilderAnchor::Deferred => Anchor::empty_tree(),
         }
     }
 
@@ -624,25 +711,54 @@ impl Builder {
     /// Adds a Sapling note to be spent in this transaction.
     ///
     /// Returns an error if the given Merkle path does not have the same anchor as the
-    /// paths for previous Sapling notes.
+    /// paths for previous Sapling notes, and [`Error::AnchorDeferred`] if this builder's
+    /// anchor is deferred (use [`Self::add_spend_unwitnessed`]).
     pub fn add_spend(
         &mut self,
         fvk: FullViewingKey,
         note: Note,
         merkle_path: MerklePath,
     ) -> Result<(), Error> {
+        let anchor = match self.anchor {
+            BuilderAnchor::Fixed(anchor) => anchor,
+            BuilderAnchor::Deferred => return Err(Error::AnchorDeferred),
+        };
         let spend = SpendInfo::new(fvk, note, merkle_path);
 
         // Consistency check: all anchors must equal the first one
-        match self.bundle_type {
-            BundleType::Transactional { .. } => {
-                if !spend.has_matching_anchor(&self.anchor) {
-                    return Err(Error::AnchorMismatch);
-                }
-            }
-            BundleType::Coinbase => {
-                return Err(Error::BundleTypeNotSatisfiable);
-            }
+        if !spend.has_matching_anchor(&anchor) {
+            return Err(Error::AnchorMismatch);
+        }
+        self.push_spend(spend)
+    }
+
+    /// Adds a Sapling note to be spent in this transaction, WITHOUT a Merkle witness: the
+    /// bundle's anchor, and with it this spend's witness, is deferred to proving time (see
+    /// [`Self::new_with_anchor_deferred`]), to be installed through the PCZT Updater role.
+    ///
+    /// `position` is the note's position in the note commitment tree, which its nullifier
+    /// commits to, so the note must already be mined. The witness-to-anchor consistency
+    /// check [`Self::add_spend`] performs is left to the point where both are installed.
+    ///
+    /// Returns [`Error::WitnessRequired`] if this builder's anchor is fixed (use
+    /// [`Self::add_spend`]).
+    pub fn add_spend_unwitnessed(
+        &mut self,
+        fvk: FullViewingKey,
+        note: Note,
+        position: Position,
+    ) -> Result<(), Error> {
+        if let BuilderAnchor::Fixed(_) = self.anchor {
+            return Err(Error::WitnessRequired);
+        }
+        self.push_spend(SpendInfo::unwitnessed(fvk, note, position))
+    }
+
+    /// Adds `spend` to the bundle, if its type permits spends and the value balance stays
+    /// in range.
+    fn push_spend(&mut self, spend: SpendInfo) -> Result<(), Error> {
+        if let BundleType::Coinbase = self.bundle_type {
+            return Err(Error::BundleTypeNotSatisfiable);
         }
 
         self.value_balance = (self.value_balance + spend.value()).ok_or(Error::InvalidAmount)?;
@@ -672,17 +788,24 @@ impl Builder {
     }
 
     /// Constructs the Sapling bundle from the builder's accumulated state.
+    ///
+    /// Returns [`Error::AnchorDeferred`] if this builder's anchor is deferred: building
+    /// proves the spends, which needs the real anchor and witnesses.
     #[cfg(feature = "circuit")]
     pub fn build<SP: SpendProver, OP: OutputProver, R: Rng, V: TryFrom<i64>>(
         self,
         extsks: &[ExtendedSpendingKey],
         rng: R,
     ) -> Result<Option<(UnauthorizedBundle<V>, SaplingMetadata)>, Error> {
+        let anchor = match self.anchor {
+            BuilderAnchor::Fixed(anchor) => anchor,
+            BuilderAnchor::Deferred => return Err(Error::AnchorDeferred),
+        };
         bundle::<SP, OP, _, _>(
             rng,
             self.bundle_type,
             self.zip212_enforcement,
-            self.anchor,
+            anchor,
             self.spends,
             self.outputs,
             extsks,
@@ -695,6 +818,8 @@ impl Builder {
         self,
         rng: impl Rng,
     ) -> Result<(crate::pczt::Bundle, SaplingMetadata), Error> {
+        let anchor = self.bundle_anchor();
+        let anchor_deferred = matches!(self.anchor, BuilderAnchor::Deferred);
         match self.zip212_enforcement {
             Zip212Enforcement::Off | Zip212Enforcement::GracePeriod => {
                 Err(Error::PcztRequiresZip212)
@@ -703,7 +828,7 @@ impl Builder {
                 rng,
                 self.bundle_type,
                 Zip212Enforcement::On,
-                self.anchor,
+                anchor,
                 self.spends,
                 self.outputs,
                 |spend_infos, output_infos, value_sum, tx_metadata, mut rng| {
@@ -722,7 +847,8 @@ impl Builder {
                             spends,
                             outputs,
                             value_sum,
-                            anchor: self.anchor,
+                            anchor,
+                            anchor_deferred,
                             bsk: None,
                         },
                         tx_metadata,
@@ -1825,5 +1951,218 @@ mod tests {
             partial.append_signatures(&[swapped_signature]).unwrap_err(),
             Error::InvalidExternalSignature
         );
+    }
+}
+
+/// A bundle whose anchor, and every spend's witness, is deferred to proving time (ZIP 374).
+#[cfg(test)]
+mod deferred_anchor_tests {
+    use incrementalmerkletree::{Hashable, Position};
+    use rand::{rngs::StdRng, SeedableRng};
+    use zip32::DiversifierIndex;
+
+    use crate::{
+        note_encryption::Zip212Enforcement, value::NoteValue, zip32::ExtendedSpendingKey, Anchor,
+        MerklePath, Node, Note, Rseed, NOTE_COMMITMENT_TREE_DEPTH,
+    };
+
+    use super::{Builder, BundleType, Error};
+
+    /// The position of the spent note in every test, away from zero so that a nullifier
+    /// computed at the wrong position cannot coincide with the right one.
+    const POSITION: u64 = 42;
+
+    /// The value of the spent note in every test, nonzero so the spend is a real one.
+    const VALUE: u64 = 5_000;
+
+    fn spending_key() -> ExtendedSpendingKey {
+        ExtendedSpendingKey::master(&[7; 32]).expect("a 32-byte seed is valid")
+    }
+
+    fn spent_note() -> Note {
+        let dfvk = spending_key().to_diversifiable_full_viewing_key();
+        let address = dfvk.find_address(DiversifierIndex::from(0u32)).unwrap().1;
+        Note::from_parts(
+            address,
+            NoteValue::from_raw(VALUE),
+            Rseed::AfterZip212([3; 32]),
+        )
+    }
+
+    /// A witness for the spent note at [`POSITION`]; its root is arbitrary but consistent.
+    fn witness() -> MerklePath {
+        MerklePath::from_parts(
+            vec![Node::empty_leaf(); NOTE_COMMITMENT_TREE_DEPTH.into()],
+            Position::from(POSITION),
+        )
+        .unwrap()
+    }
+
+    /// A deferred builder spending the test note without a witness, built for a PCZT, with
+    /// the index of the real spend in the shuffled bundle.
+    fn deferred_bundle() -> (crate::pczt::Bundle, usize) {
+        let dfvk = spending_key().to_diversifiable_full_viewing_key();
+        let mut builder =
+            Builder::new_with_anchor_deferred(Zip212Enforcement::On, BundleType::DEFAULT);
+        builder
+            .add_spend_unwitnessed(dfvk.fvk().clone(), spent_note(), Position::from(POSITION))
+            .unwrap();
+        let (bundle, meta) = builder.build_for_pczt(StdRng::seed_from_u64(1)).unwrap();
+        (bundle, meta.spend_index(0).unwrap())
+    }
+
+    #[test]
+    fn a_deferred_builder_refuses_witnessed_spends() {
+        let dfvk = spending_key().to_diversifiable_full_viewing_key();
+        let mut builder =
+            Builder::new_with_anchor_deferred(Zip212Enforcement::On, BundleType::DEFAULT);
+        assert_eq!(
+            builder.add_spend(dfvk.fvk().clone(), spent_note(), witness()),
+            Err(Error::AnchorDeferred)
+        );
+    }
+
+    #[test]
+    fn an_anchored_builder_refuses_unwitnessed_spends() {
+        let dfvk = spending_key().to_diversifiable_full_viewing_key();
+        let mut builder = Builder::new(
+            Zip212Enforcement::On,
+            BundleType::DEFAULT,
+            Anchor::empty_tree(),
+        );
+        assert_eq!(
+            builder.add_spend_unwitnessed(
+                dfvk.fvk().clone(),
+                spent_note(),
+                Position::from(POSITION)
+            ),
+            Err(Error::WitnessRequired)
+        );
+    }
+
+    #[test]
+    fn a_coinbase_bundle_refuses_unwitnessed_spends() {
+        let dfvk = spending_key().to_diversifiable_full_viewing_key();
+        let mut builder =
+            Builder::new_with_anchor_deferred(Zip212Enforcement::On, BundleType::Coinbase);
+        assert_eq!(
+            builder.add_spend_unwitnessed(
+                dfvk.fvk().clone(),
+                spent_note(),
+                Position::from(POSITION)
+            ),
+            Err(Error::BundleTypeNotSatisfiable)
+        );
+    }
+
+    /// The PCZT carries the placeholder anchor and reports the deferral; the real spend has
+    /// no witness, and its nullifier is the one its tree position determines.
+    #[test]
+    fn a_deferred_pczt_spend_has_its_positional_nullifier_and_no_witness() {
+        let (bundle, index) = deferred_bundle();
+        assert!(bundle.anchor_deferred());
+        assert_eq!(bundle.anchor(), &Anchor::empty_tree());
+
+        let spend = &bundle.spends()[index];
+        assert!(spend.witness().is_none());
+        assert_eq!(spend.value(), &Some(NoteValue::from_raw(VALUE)));
+        let dfvk = spending_key().to_diversifiable_full_viewing_key();
+        assert_eq!(
+            spend.nullifier(),
+            &spent_note().nf(dfvk.fvk().vk.nk(), POSITION)
+        );
+
+        // The padding spend keeps its own (arbitrary) witness, as in an anchored bundle.
+        assert!(bundle
+            .spends()
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .all(|(_, spend)| spend.witness().is_some()));
+    }
+
+    /// An anchored builder computes the same nullifier for the same note at the same
+    /// position: deferring the witness does not change what the spend commits to.
+    #[test]
+    fn deferral_does_not_change_the_nullifier() {
+        let dfvk = spending_key().to_diversifiable_full_viewing_key();
+        let path = witness();
+        let anchor = Anchor::from(path.root(Node::from_cmu(&spent_note().cmu())));
+        let mut builder = Builder::new(Zip212Enforcement::On, BundleType::DEFAULT, anchor);
+        builder
+            .add_spend(dfvk.fvk().clone(), spent_note(), path)
+            .unwrap();
+        let (anchored, meta) = builder.build_for_pczt(StdRng::seed_from_u64(1)).unwrap();
+        let anchored_nullifier = anchored.spends()[meta.spend_index(0).unwrap()].nullifier();
+
+        let (deferred, index) = deferred_bundle();
+        assert_eq!(deferred.spends()[index].nullifier(), anchored_nullifier);
+        assert!(!anchored.anchor_deferred());
+    }
+
+    /// A deferred spend can be signed before its anchor or witness is known, which is what
+    /// deferral is for.
+    #[test]
+    fn a_deferred_spend_signs_before_its_anchor_is_known() {
+        let (mut bundle, index) = deferred_bundle();
+        let ask = spending_key().expsk().ask().clone();
+        let spend = &mut bundle.spends_mut()[index];
+        spend.sign([9; 32], &ask, StdRng::seed_from_u64(2)).unwrap();
+        assert!(spend.spend_auth_sig().is_some());
+    }
+
+    /// The Updater installs the real anchor and witness, clearing the deferral.
+    #[test]
+    fn the_updater_installs_the_anchor_and_witness() {
+        let (mut bundle, index) = deferred_bundle();
+        let path = witness();
+        let anchor = Anchor::from(path.root(Node::from_cmu(&spent_note().cmu())));
+        bundle
+            .update_with(|mut updater| {
+                updater.set_anchor(anchor);
+                updater.update_spend_with(index, |mut spend| {
+                    spend.set_witness(path.clone());
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert!(!bundle.anchor_deferred());
+        assert_eq!(bundle.anchor(), &anchor);
+        assert_eq!(bundle.spends()[index].witness(), &Some(path));
+    }
+
+    #[cfg(feature = "circuit")]
+    #[test]
+    fn the_prover_refuses_a_deferred_anchor() {
+        use crate::{
+            pczt::ProverError,
+            prover::mock::{MockOutputProver, MockSpendProver},
+        };
+
+        let (mut bundle, _) = deferred_bundle();
+        let result = bundle.create_proofs(
+            &MockSpendProver,
+            &MockOutputProver,
+            StdRng::seed_from_u64(3),
+        );
+        assert!(matches!(result, Err(ProverError::AnchorDeferred)));
+    }
+
+    #[cfg(feature = "circuit")]
+    #[test]
+    fn an_in_memory_build_refuses_a_deferred_anchor() {
+        use crate::prover::mock::{MockOutputProver, MockSpendProver};
+
+        let dfvk = spending_key().to_diversifiable_full_viewing_key();
+        let mut builder =
+            Builder::new_with_anchor_deferred(Zip212Enforcement::On, BundleType::DEFAULT);
+        builder
+            .add_spend_unwitnessed(dfvk.fvk().clone(), spent_note(), Position::from(POSITION))
+            .unwrap();
+        let result = builder.build::<MockSpendProver, MockOutputProver, _, i64>(
+            &[spending_key()],
+            StdRng::seed_from_u64(4),
+        );
+        assert!(matches!(result, Err(Error::AnchorDeferred)));
     }
 }

@@ -42,6 +42,7 @@ impl Bundle {
             outputs,
             value_sum,
             anchor,
+            anchor_deferred: false,
             bsk,
         })
     }

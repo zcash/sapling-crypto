@@ -9,6 +9,12 @@ and this library adheres to Rust's notion of
 
 ### Added
 - `sapling_crypto::circuit::{SpendVerifyingKey, OutputVerifyingKey}::{read, write}`
+- `sapling_crypto::builder::Builder::{new_with_anchor_deferred, add_spend_unwitnessed}`
+- `sapling_crypto::builder::Error::{AnchorDeferred, WitnessRequired}`
+- `sapling_crypto::pczt::Bundle::anchor_deferred`
+- `sapling_crypto::pczt::Updater::set_anchor`
+- `sapling_crypto::pczt::SpendUpdater::set_witness`
+- `sapling_crypto::pczt::ProverError::AnchorDeferred`
 - `sapling_crypto::Bundle::{map_authorization_with_anchor, try_map_authorization_with_anchor}`
 - `sapling_crypto::Bundle::prepare_with_sighashes`
 - `sapling_crypto::Bundle::apply_signatures_with_sighashes`

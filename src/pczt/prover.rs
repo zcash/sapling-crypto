@@ -19,6 +19,13 @@ impl super::Bundle {
         S: SpendProver,
         O: OutputProver,
     {
+        // A deferred-anchor bundle still carries the empty-tree placeholder as its anchor;
+        // the real anchor must first be installed through the Updater role, which clears
+        // the deferral. Proving against the placeholder would produce invalid proofs.
+        if self.anchor_deferred && !self.spends.is_empty() {
+            return Err(ProverError::AnchorDeferred);
+        }
+
         for spend in &mut self.spends {
             let proof_generation_key = spend
                 .proof_generation_key
@@ -90,6 +97,11 @@ impl super::Bundle {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ProverError {
+    /// The bundle's anchor is deferred ([ZIP 374]); it must be installed through the
+    /// Updater role before proving.
+    ///
+    /// [ZIP 374]: https://zips.z.cash/zip-0374
+    AnchorDeferred,
     /// The `recipient` field has an invalid diversifier.
     ///
     /// This should instead present as a [`ParseError::InvalidRecipient`] earlier on when
@@ -116,6 +128,9 @@ pub enum ProverError {
 impl fmt::Display for ProverError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            ProverError::AnchorDeferred => {
+                write!(f, "the anchor must be installed before the Prover role")
+            }
             ProverError::InvalidDiversifier => {
                 write!(f, "`recipient` has invalid diversifier")
             }

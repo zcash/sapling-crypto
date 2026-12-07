@@ -3,7 +3,7 @@ use core::fmt;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::ProofGenerationKey;
+use crate::{Anchor, MerklePath, ProofGenerationKey};
 
 use super::{Bundle, Output, Spend, Zip32Derivation};
 
@@ -24,6 +24,15 @@ impl Updater<'_> {
     /// Provides read access to the bundle being updated.
     pub fn bundle(&self) -> &Bundle {
         self.0
+    }
+
+    /// Installs the real bundle anchor for a deferred-anchor bundle ([ZIP 374]), replacing
+    /// the empty-tree placeholder and clearing the deferral so the Prover uses this anchor.
+    ///
+    /// [ZIP 374]: https://zips.z.cash/zip-0374
+    pub fn set_anchor(&mut self, anchor: Anchor) {
+        self.0.anchor = anchor;
+        self.0.anchor_deferred = false;
     }
 
     /// Updates the spend at the given index with information provided in the given
@@ -59,6 +68,15 @@ impl Updater<'_> {
 pub struct SpendUpdater<'a>(&'a mut Spend);
 
 impl SpendUpdater<'_> {
+    /// Installs the Merkle witness for the spent note. Required for a deferred-anchor
+    /// bundle ([ZIP 374]), whose spends are built with no witness; the Prover role requires
+    /// it.
+    ///
+    /// [ZIP 374]: https://zips.z.cash/zip-0374
+    pub fn set_witness(&mut self, witness: MerklePath) {
+        self.0.witness = Some(witness);
+    }
+
     /// Sets the proof generation key for this spend.
     ///
     /// Returns an error if the proof generation key does not match the spend.
