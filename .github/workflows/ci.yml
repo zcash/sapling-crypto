@@ -48,6 +48,29 @@ jobs:
       - name: Verify working directory is clean (excluding lockfile)
         run: git diff --exit-code ':!Cargo.lock'
 
+  test-features:
+    name: Test features (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - name: serial
+            args: --no-default-features
+          - name: default
+            args: ""
+          - name: multicore
+            args: --no-default-features --features multicore
+          - name: circuit-serial
+            args: --no-default-features --features circuit
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Run tests
+        run: cargo test --locked --release ${{ matrix.args }}
+      - name: Verify working directory is clean
+        run: git diff --exit-code
+
   build-nostd:
     name: Build target ${{ matrix.target }}
     runs-on: ubuntu-latest
@@ -119,6 +142,7 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           working-directory: ${{ inputs.target }}
+          check-args: --locked --all-targets --all-features
           deny: warnings
 
   doc-links:
