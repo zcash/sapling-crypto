@@ -29,10 +29,21 @@ impl Updater<'_> {
     /// Installs the real bundle anchor for a deferred-anchor bundle ([ZIP 374]), replacing
     /// the empty-tree placeholder and clearing the deferral so the Prover uses this anchor.
     ///
+    /// Returns [`UpdaterError::AnchorNotDeferred`] if the bundle's anchor is not deferred,
+    /// including when it was already installed, and [`UpdaterError::SpendAlreadyProven`]
+    /// if a spend already has a proof, which commits to the previous anchor.
+    ///
     /// [ZIP 374]: https://zips.z.cash/zip-0374
-    pub fn set_anchor(&mut self, anchor: Anchor) {
+    pub fn set_anchor(&mut self, anchor: Anchor) -> Result<(), UpdaterError> {
+        if !self.0.anchor_deferred {
+            return Err(UpdaterError::AnchorNotDeferred);
+        }
+        if self.0.spends.iter().any(|spend| spend.zkproof.is_some()) {
+            return Err(UpdaterError::SpendAlreadyProven);
+        }
         self.0.anchor = anchor;
         self.0.anchor_deferred = false;
+        Ok(())
     }
 
     /// Updates the spend at the given index with information provided in the given
@@ -124,8 +135,12 @@ impl OutputUpdater<'_> {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum UpdaterError {
+    /// The bundle's anchor is not deferred, so it cannot be replaced.
+    AnchorNotDeferred,
     /// An out-of-bounds index was provided when looking up a spend or output.
     InvalidIndex,
+    /// A spend already has a proof, which commits to the bundle's current anchor.
+    SpendAlreadyProven,
     /// The provided `proof_generation_key` does not match the spend.
     WrongProofGenerationKey,
 }
@@ -133,7 +148,19 @@ pub enum UpdaterError {
 impl fmt::Display for UpdaterError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            UpdaterError::AnchorNotDeferred => {
+                write!(
+                    f,
+                    "the bundle's anchor is not deferred, so it cannot be replaced"
+                )
+            }
             UpdaterError::InvalidIndex => write!(f, "Spend or output index is out-of-bounds"),
+            UpdaterError::SpendAlreadyProven => {
+                write!(
+                    f,
+                    "a spend already has a proof for the bundle's current anchor"
+                )
+            }
             UpdaterError::WrongProofGenerationKey => {
                 write!(f, "`proof_generation_key` does not own the spent note")
             }

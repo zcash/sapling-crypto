@@ -2151,7 +2151,7 @@ mod deferred_anchor_tests {
         let anchor = Anchor::from(path.root(Node::from_cmu(&spent_note().cmu())));
         bundle
             .update_with(|mut updater| {
-                updater.set_anchor(anchor);
+                updater.set_anchor(anchor)?;
                 updater.update_spend_with(index, |mut spend| {
                     spend.set_witness(path.clone());
                     Ok(())
@@ -2161,6 +2161,50 @@ mod deferred_anchor_tests {
         assert!(!bundle.anchor_deferred());
         assert_eq!(bundle.anchor(), &anchor);
         assert_eq!(bundle.spends()[index].witness(), &Some(path));
+    }
+
+    /// The Updater installs the anchor once: a second call, or a call on a bundle whose
+    /// anchor was fixed at construction, is refused.
+    #[test]
+    fn the_updater_refuses_to_replace_a_fixed_anchor() {
+        use crate::pczt::UpdaterError;
+
+        let (mut bundle, _) = deferred_bundle();
+        let anchor = Anchor::from(witness().root(Node::from_cmu(&spent_note().cmu())));
+        bundle
+            .update_with(|mut updater| updater.set_anchor(anchor))
+            .unwrap();
+        assert!(matches!(
+            bundle.update_with(|mut updater| updater.set_anchor(Anchor::empty_tree())),
+            Err(UpdaterError::AnchorNotDeferred)
+        ));
+        assert_eq!(bundle.anchor(), &anchor);
+
+        let dfvk = spending_key().to_diversifiable_full_viewing_key();
+        let mut builder = Builder::new(Zip212Enforcement::On, BundleType::DEFAULT, anchor);
+        builder
+            .add_spend(dfvk.fvk().clone(), spent_note(), witness())
+            .unwrap();
+        let (mut anchored, _) = builder.build_for_pczt(StdRng::seed_from_u64(1)).unwrap();
+        assert!(matches!(
+            anchored.update_with(|mut updater| updater.set_anchor(Anchor::empty_tree())),
+            Err(UpdaterError::AnchorNotDeferred)
+        ));
+    }
+
+    /// The Updater refuses to install an anchor once a spend has a proof, which commits to
+    /// the anchor the bundle had when it was proven.
+    #[test]
+    fn the_updater_refuses_an_anchor_after_proving() {
+        use crate::{constants::GROTH_PROOF_SIZE, pczt::UpdaterError};
+
+        let (mut bundle, index) = deferred_bundle();
+        bundle.spends[index].zkproof = Some([0; GROTH_PROOF_SIZE]);
+        assert!(matches!(
+            bundle.update_with(|mut updater| updater.set_anchor(Anchor::empty_tree())),
+            Err(UpdaterError::SpendAlreadyProven)
+        ));
+        assert!(bundle.anchor_deferred());
     }
 
     #[cfg(feature = "circuit")]
