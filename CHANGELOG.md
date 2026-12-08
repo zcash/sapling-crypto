@@ -19,6 +19,7 @@ and this library adheres to Rust's notion of
   MismatchedWitnessPosition}`
 - `sapling_crypto::pczt::Spend::position`
 - `sapling_crypto::pczt::ParseError::MismatchedWitnessPosition`
+- `sapling_crypto::pczt::TxExtractorError::AnchorDeferred`
 - `sapling_crypto::Bundle::{map_authorization_with_anchor, try_map_authorization_with_anchor}`
 - `sapling_crypto::Bundle::prepare_with_sighashes`
 - `sapling_crypto::Bundle::apply_signatures_with_sighashes`

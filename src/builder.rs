@@ -2210,6 +2210,40 @@ mod deferred_anchor_tests {
         assert!(spend.spend_auth_sig().is_some());
     }
 
+    /// The effects of a deferred bundle give its spends no anchor, rather than the
+    /// placeholder; once the anchor is installed, they carry it.
+    #[test]
+    fn deferred_effects_have_no_anchor() {
+        let (mut bundle, _) = deferred_bundle();
+        let effects = bundle.extract_effects::<i64>().unwrap().unwrap();
+        assert!(effects
+            .shielded_spends()
+            .iter()
+            .all(|spend| spend.anchor().is_none()));
+
+        let anchor = Anchor::from(witness().root(Node::from_cmu(&spent_note().cmu())));
+        bundle
+            .update_with(|mut updater| updater.set_anchor(anchor))
+            .unwrap();
+        let effects = bundle.extract_effects::<i64>().unwrap().unwrap();
+        assert!(effects
+            .shielded_spends()
+            .iter()
+            .all(|spend| spend.anchor() == &Some(anchor.inner())));
+    }
+
+    /// Extraction reports a deferred anchor as the reason it cannot proceed.
+    #[test]
+    fn extraction_refuses_a_deferred_anchor() {
+        use crate::pczt::TxExtractorError;
+
+        let (bundle, _) = deferred_bundle();
+        assert!(matches!(
+            bundle.extract::<i64>(),
+            Err(TxExtractorError::AnchorDeferred)
+        ));
+    }
+
     /// The Updater installs the real anchor and witness, clearing the deferral.
     #[test]
     fn the_updater_installs_the_anchor_and_witness() {
