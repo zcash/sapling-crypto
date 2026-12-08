@@ -4,7 +4,8 @@ use rand::{CryptoRng, Rng};
 
 use crate::{
     prover::{OutputProver, SpendProver},
-    Note, Rseed,
+    value::NoteValue,
+    Anchor, Node, Note, Rseed,
 };
 
 impl super::Bundle {
@@ -46,6 +47,13 @@ impl super::Bundle {
                 .ok_or(ProverError::MissingValueCommitTrapdoor)?;
 
             let merkle_path = spend.witness.clone().ok_or(ProverError::MissingWitness)?;
+
+            // The Spend circuit does not constrain the anchor of a zero-valued note.
+            if note.value() != NoteValue::ZERO
+                && Anchor::from(merkle_path.root(Node::from_cmu(&note.cmu()))) != self.anchor
+            {
+                return Err(ProverError::WitnessAnchorMismatch);
+            }
 
             let circuit = S::prepare_circuit(
                 proof_generation_key,
@@ -123,6 +131,8 @@ pub enum ProverError {
     MissingValueCommitTrapdoor,
     /// The Prover role requires all `witness` fields to be set.
     MissingWitness,
+    /// A spend's `witness` does not root its note to the bundle's anchor.
+    WitnessAnchorMismatch,
 }
 
 impl fmt::Display for ProverError {
@@ -153,6 +163,12 @@ impl fmt::Display for ProverError {
                 write!(f, "`rcv` must be set for the Prover role")
             }
             ProverError::MissingWitness => write!(f, "`witness` must be set for the Prover role"),
+            ProverError::WitnessAnchorMismatch => {
+                write!(
+                    f,
+                    "a spend's `witness` does not root its note to the anchor"
+                )
+            }
         }
     }
 }

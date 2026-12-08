@@ -14,7 +14,7 @@ and this library adheres to Rust's notion of
 - `sapling_crypto::pczt::Bundle::anchor_deferred`
 - `sapling_crypto::pczt::Updater::set_anchor`
 - `sapling_crypto::pczt::SpendUpdater::set_witness`
-- `sapling_crypto::pczt::ProverError::AnchorDeferred`
+- `sapling_crypto::pczt::ProverError::{AnchorDeferred, WitnessAnchorMismatch}`
 - `sapling_crypto::pczt::UpdaterError::{AnchorNotDeferred, SpendAlreadyProven}`
 - `sapling_crypto::Bundle::{map_authorization_with_anchor, try_map_authorization_with_anchor}`
 - `sapling_crypto::Bundle::prepare_with_sighashes`

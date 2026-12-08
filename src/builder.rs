@@ -2224,6 +2224,49 @@ mod deferred_anchor_tests {
         assert!(matches!(result, Err(ProverError::AnchorDeferred)));
     }
 
+    /// Installs `anchor`, the test witness, and the spending key's proof generation key
+    /// into the real spend of a deferred bundle, then proves it.
+    #[cfg(feature = "circuit")]
+    fn prove_with_anchor(anchor: Anchor) -> Result<(), crate::pczt::ProverError> {
+        use crate::prover::mock::{MockOutputProver, MockSpendProver};
+
+        let (mut bundle, index) = deferred_bundle();
+        bundle
+            .update_with(|mut updater| {
+                updater.set_anchor(anchor)?;
+                updater.update_spend_with(index, |mut spend| {
+                    spend.set_witness(witness());
+                    spend.set_proof_generation_key(spending_key().expsk().proof_generation_key())
+                })
+            })
+            .unwrap();
+        bundle.create_proofs(
+            &MockSpendProver,
+            &MockOutputProver,
+            StdRng::seed_from_u64(5),
+        )
+    }
+
+    /// The Prover proves a spend whose witness roots its note to the installed anchor.
+    #[cfg(feature = "circuit")]
+    #[test]
+    fn the_prover_accepts_a_witness_matching_the_anchor() {
+        let anchor = Anchor::from(witness().root(Node::from_cmu(&spent_note().cmu())));
+        prove_with_anchor(anchor).unwrap();
+    }
+
+    /// The Prover refuses a spend whose witness does not root its note to the anchor.
+    #[cfg(feature = "circuit")]
+    #[test]
+    fn the_prover_refuses_a_witness_for_another_anchor() {
+        use crate::pczt::ProverError;
+
+        assert!(matches!(
+            prove_with_anchor(Anchor::empty_tree()),
+            Err(ProverError::WitnessAnchorMismatch)
+        ));
+    }
+
     #[cfg(feature = "circuit")]
     #[test]
     fn an_in_memory_build_refuses_a_deferred_anchor() {
