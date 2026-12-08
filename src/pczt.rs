@@ -88,8 +88,11 @@ pub struct Bundle {
 
 impl Bundle {
     /// Whether this bundle's anchor is deferred to proving time ([ZIP 374]): its `anchor`
-    /// is then the empty-tree root as a placeholder, its spends carry no witness, and a PCZT
-    /// serializer should emit the anchor as absent.
+    /// is then the empty-tree root as a placeholder, each spend that was added with
+    /// [`Builder::add_spend_unwitnessed`] has no witness, and a PCZT serializer should emit
+    /// the anchor as absent.
+    ///
+    /// [`Builder::add_spend_unwitnessed`]: crate::builder::Builder::add_spend_unwitnessed
     ///
     /// Set by a Constructor that defers the anchor, or by [`Bundle::parse`] given an absent
     /// anchor, and cleared by an Updater installing the real one.
