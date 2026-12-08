@@ -5,6 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use ff::PrimeField;
+use incrementalmerkletree::Position;
 use zcash_note_encryption::{EphemeralKeyBytes, OutgoingCipherKey};
 use zip32::ChildIndex;
 
@@ -62,6 +63,9 @@ impl Bundle {
 
 impl Spend {
     /// Parses a PCZT spend from its component parts.
+    ///
+    /// Returns [`ParseError::MismatchedWitnessPosition`] if both `position` and `witness`
+    /// are provided and the witness is for another position.
     #[allow(clippy::too_many_arguments)]
     pub fn parse(
         cv: [u8; 32],
@@ -75,6 +79,7 @@ impl Spend {
         rseed: Option<[u8; 32]>,
         rcv: Option<[u8; 32]>,
         proof_generation_key: Option<([u8; 32], [u8; 32])>,
+        position: Option<u32>,
         witness: Option<(u32, [[u8; 32]; 32])>,
         alpha: Option<[u8; 32]>,
         zip32_derivation: Option<Zip32Derivation>,
@@ -147,6 +152,13 @@ impl Spend {
             })
             .transpose()?;
 
+        let position = position.map(|position| Position::from(u64::from(position)));
+        if let (Some(position), Some(witness)) = (position, &witness) {
+            if witness.position() != position {
+                return Err(ParseError::MismatchedWitnessPosition);
+            }
+        }
+
         let alpha = alpha
             .map(|alpha| {
                 jubjub::Scalar::from_repr(alpha)
@@ -173,6 +185,7 @@ impl Spend {
             rseed,
             rcv,
             proof_generation_key,
+            position,
             witness,
             alpha,
             zip32_derivation,
@@ -310,6 +323,8 @@ pub enum ParseError {
     InvalidWitness,
     /// An invalid `zip32_derivation` was provided.
     InvalidZip32Derivation,
+    /// The provided `witness` is for a position other than `position`.
+    MismatchedWitnessPosition,
     /// Both `rcm` and `rseed` were provided for a Spend.
     MixedNoteCommitRandomnessAndRseed,
 }
@@ -332,6 +347,9 @@ impl fmt::Display for ParseError {
             ParseError::InvalidValueCommitTrapdoor => write!(f, "invalid `rcv`"),
             ParseError::InvalidWitness => write!(f, "invalid `witness`"),
             ParseError::InvalidZip32Derivation => write!(f, "invalid `zip32_derivation`"),
+            ParseError::MismatchedWitnessPosition => {
+                write!(f, "`witness` is for a position other than `position`")
+            }
             ParseError::MixedNoteCommitRandomnessAndRseed => {
                 write!(f, "both `rcm` and `rseed` were provided for a spend")
             }

@@ -83,9 +83,22 @@ impl SpendUpdater<'_> {
     /// bundle ([ZIP 374]), whose spends are built with no witness; the Prover role requires
     /// it.
     ///
+    /// Returns [`UpdaterError::MismatchedWitnessPosition`] if the spend records the note's
+    /// position and the witness is for another one, since the nullifier commits to that
+    /// position.
+    ///
     /// [ZIP 374]: https://zips.z.cash/zip-0374
-    pub fn set_witness(&mut self, witness: MerklePath) {
-        self.0.witness = Some(witness);
+    pub fn set_witness(&mut self, witness: MerklePath) -> Result<(), UpdaterError> {
+        match self.0.position {
+            Some(position) if position != witness.position() => {
+                Err(UpdaterError::MismatchedWitnessPosition)
+            }
+            _ => {
+                self.0.position = Some(witness.position());
+                self.0.witness = Some(witness);
+                Ok(())
+            }
+        }
     }
 
     /// Sets the proof generation key for this spend.
@@ -139,6 +152,8 @@ pub enum UpdaterError {
     AnchorNotDeferred,
     /// An out-of-bounds index was provided when looking up a spend or output.
     InvalidIndex,
+    /// The provided witness is for a position other than the spent note's.
+    MismatchedWitnessPosition,
     /// A spend already has a proof, which commits to the bundle's current anchor.
     SpendAlreadyProven,
     /// The provided `proof_generation_key` does not match the spend.
@@ -155,6 +170,12 @@ impl fmt::Display for UpdaterError {
                 )
             }
             UpdaterError::InvalidIndex => write!(f, "Spend or output index is out-of-bounds"),
+            UpdaterError::MismatchedWitnessPosition => {
+                write!(
+                    f,
+                    "the witness is for a position other than the spent note's"
+                )
+            }
             UpdaterError::SpendAlreadyProven => {
                 write!(
                     f,

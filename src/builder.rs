@@ -388,6 +388,7 @@ impl PreparedSpendInfo {
                 .dummy_expsk
                 .as_ref()
                 .map(|expsk| expsk.proof_generation_key()),
+            position: Some(self.position),
             witness: self.witness,
             alpha: Some(alpha),
             zip32_derivation: None,
@@ -2152,15 +2153,82 @@ mod deferred_anchor_tests {
         bundle
             .update_with(|mut updater| {
                 updater.set_anchor(anchor)?;
-                updater.update_spend_with(index, |mut spend| {
-                    spend.set_witness(path.clone());
-                    Ok(())
-                })
+                updater.update_spend_with(index, |mut spend| spend.set_witness(path.clone()))
             })
             .unwrap();
         assert!(!bundle.anchor_deferred());
         assert_eq!(bundle.anchor(), &anchor);
         assert_eq!(bundle.spends()[index].witness(), &Some(path));
+    }
+
+    /// A Signer can verify a deferred spend's nullifier before its witness exists, from
+    /// the position the Constructor recorded.
+    #[test]
+    fn a_signer_verifies_a_deferred_nullifier_from_its_position() {
+        let (bundle, index) = deferred_bundle();
+        let spend = &bundle.spends()[index];
+        assert_eq!(spend.position(), Some(Position::from(POSITION)));
+        let dfvk = spending_key().to_diversifiable_full_viewing_key();
+        spend.verify_nullifier(Some(dfvk.fvk())).unwrap();
+    }
+
+    /// The Updater refuses a witness for a position other than the one the nullifier
+    /// commits to.
+    #[test]
+    fn the_updater_refuses_a_witness_at_another_position() {
+        use crate::pczt::UpdaterError;
+
+        let (mut bundle, index) = deferred_bundle();
+        let elsewhere = MerklePath::from_parts(
+            vec![Node::empty_leaf(); NOTE_COMMITMENT_TREE_DEPTH.into()],
+            Position::from(POSITION + 1),
+        )
+        .unwrap();
+        assert!(matches!(
+            bundle.update_with(|mut updater| {
+                updater.update_spend_with(index, |mut spend| spend.set_witness(elsewhere))
+            }),
+            Err(UpdaterError::MismatchedWitnessPosition)
+        ));
+        assert!(bundle.spends()[index].witness().is_none());
+    }
+
+    /// Parsing refuses a spend whose witness is for a position other than its own.
+    #[test]
+    fn parsing_refuses_a_witness_at_another_position() {
+        use crate::pczt::{ParseError, Spend};
+
+        let (bundle, index) = deferred_bundle();
+        let spend = &bundle.spends()[index];
+        let parse = |position: u32| {
+            Spend::parse(
+                spend.cv().to_bytes(),
+                spend.nullifier().0,
+                (*spend.rk()).into(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(position),
+                Some((
+                    POSITION as u32,
+                    [Node::empty_leaf().to_bytes(); NOTE_COMMITMENT_TREE_DEPTH as usize],
+                )),
+                None,
+                None,
+                None,
+                Default::default(),
+            )
+        };
+        parse(POSITION as u32).unwrap();
+        assert!(matches!(
+            parse(POSITION as u32 + 1),
+            Err(ParseError::MismatchedWitnessPosition)
+        ));
     }
 
     /// The Updater installs the anchor once: a second call, or a call on a bundle whose
@@ -2235,7 +2303,7 @@ mod deferred_anchor_tests {
             .update_with(|mut updater| {
                 updater.set_anchor(anchor)?;
                 updater.update_spend_with(index, |mut spend| {
-                    spend.set_witness(witness());
+                    spend.set_witness(witness())?;
                     spend.set_proof_generation_key(spending_key().expsk().proof_generation_key())
                 })
             })

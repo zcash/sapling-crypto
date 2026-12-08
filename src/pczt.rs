@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use getset::Getters;
+use incrementalmerkletree::Position;
 use redjubjub::{Binding, SpendAuth};
 use zcash_note_encryption::{EphemeralKeyBytes, OutgoingCipherKey, OUT_CIPHERTEXT_SIZE};
 use zip32::ChildIndex;
@@ -173,6 +174,9 @@ pub struct Spend {
     /// - This is required by the Prover.
     pub(crate) proof_generation_key: Option<ProofGenerationKey>,
 
+    #[getset(skip)]
+    pub(crate) position: Option<Position>,
+
     /// A witness from the note to the bundle's anchor.
     ///
     /// - This is set by the Updater.
@@ -200,6 +204,20 @@ pub struct Spend {
 
     /// Proprietary fields related to the note being spent.
     pub(crate) proprietary: BTreeMap<String, Vec<u8>>,
+}
+
+impl Spend {
+    /// The position of the spent note in the note commitment tree, which its nullifier
+    /// commits to.
+    ///
+    /// Set by the Constructor, including for a spend whose witness is deferred to proving
+    /// time ([ZIP 374]), so that a Signer can verify the nullifier before the witness
+    /// exists. When `witness` is also set, its position is this one.
+    ///
+    /// [ZIP 374]: https://zips.z.cash/zip-0374
+    pub fn position(&self) -> Option<Position> {
+        self.position
+    }
 }
 
 /// Information about a Sapling output within a transaction.

@@ -52,7 +52,7 @@ impl super::Spend {
     /// - `recipient`
     /// - `value`
     /// - `rseed`
-    /// - `witness`
+    /// - `position` or `witness`
     ///
     /// In addition, at least one of the `proof_generation_key` field or `expected_fvk`
     /// must be provided.
@@ -79,9 +79,12 @@ impl super::Spend {
             return Err(VerifyError::WrongFvkForNote);
         }
 
-        let merkle_path = self.witness().as_ref().ok_or(VerifyError::MissingWitness)?;
+        let position = self
+            .position
+            .or_else(|| self.witness.as_ref().map(|witness| witness.position()))
+            .ok_or(VerifyError::MissingWitness)?;
 
-        if note.nf(vk.nk(), merkle_path.position().into()) == self.nullifier {
+        if note.nf(vk.nk(), position.into()) == self.nullifier {
             Ok(())
         } else {
             Err(VerifyError::InvalidNullifier)
@@ -180,7 +183,7 @@ pub enum VerifyError {
     MissingValue,
     /// `cv` verification requires `rcv` to be set.
     MissingValueCommitTrapdoor,
-    /// `nullifier` verification requires `witness` to be set.
+    /// `nullifier` verification requires `position` or `witness` to be set.
     MissingWitness,
     /// The provided `fvk` does not own the spent note.
     WrongFvkForNote,
@@ -222,7 +225,10 @@ impl fmt::Display for VerifyError {
                 write!(f, "`rcv` missing for `cv` verification")
             }
             VerifyError::MissingWitness => {
-                write!(f, "`witness` missing for `nullifier` verification")
+                write!(
+                    f,
+                    "`position` and `witness` missing for `nullifier` verification"
+                )
             }
             VerifyError::WrongFvkForNote => write!(f, "`fvk` does not own the spent note"),
         }

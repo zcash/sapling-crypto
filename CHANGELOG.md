@@ -15,7 +15,10 @@ and this library adheres to Rust's notion of
 - `sapling_crypto::pczt::Updater::set_anchor`
 - `sapling_crypto::pczt::SpendUpdater::set_witness`
 - `sapling_crypto::pczt::ProverError::{AnchorDeferred, WitnessAnchorMismatch}`
-- `sapling_crypto::pczt::UpdaterError::{AnchorNotDeferred, SpendAlreadyProven}`
+- `sapling_crypto::pczt::UpdaterError::{AnchorNotDeferred, SpendAlreadyProven,
+  MismatchedWitnessPosition}`
+- `sapling_crypto::pczt::Spend::position`
+- `sapling_crypto::pczt::ParseError::MismatchedWitnessPosition`
 - `sapling_crypto::Bundle::{map_authorization_with_anchor, try_map_authorization_with_anchor}`
 - `sapling_crypto::Bundle::prepare_with_sighashes`
 - `sapling_crypto::Bundle::apply_signatures_with_sighashes`
@@ -44,6 +47,10 @@ and this library adheres to Rust's notion of
 - `sapling_crypto::pczt::Bundle::parse` takes its `anchor` as an
   `Option<[u8; 32]>`. An absent anchor yields a bundle whose anchor is deferred
   (ZIP 374).
+- `sapling_crypto::pczt::Spend::parse` takes the spent note's `position`, which
+  must agree with the `witness` when both are provided.
+- `sapling_crypto::pczt::Spend::verify_nullifier` reads the note position from
+  `position`, falling back to `witness`, so it no longer requires a witness.
 
 ### Fixed
 - `sapling_crypto::zip32::DiversifiableFullViewingKey::decrypt_diversifier` now
