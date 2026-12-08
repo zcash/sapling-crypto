@@ -90,8 +90,8 @@ impl Bundle {
     /// is then the empty-tree root as a placeholder, its spends carry no witness, and a PCZT
     /// serializer should emit the anchor as absent.
     ///
-    /// Set by a Constructor that defers the anchor, and cleared by an Updater installing the
-    /// real one.
+    /// Set by a Constructor that defers the anchor, or by [`Bundle::parse`] given an absent
+    /// anchor, and cleared by an Updater installing the real one.
     ///
     /// [ZIP 374]: https://zips.z.cash/zip-0374
     pub fn anchor_deferred(&self) -> bool {

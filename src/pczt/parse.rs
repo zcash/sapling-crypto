@@ -19,25 +19,35 @@ use crate::{
 
 impl Bundle {
     /// Parses a PCZT bundle from its component parts.
+    ///
+    /// An absent `anchor` marks the bundle's anchor as deferred to proving time ([ZIP 374]):
+    /// the bundle then carries the empty-tree root as a placeholder, and reports the
+    /// deferral through [`Bundle::anchor_deferred`] until an Updater installs the real
+    /// anchor.
+    ///
+    /// [ZIP 374]: https://zips.z.cash/zip-0374
     pub fn parse(
         spends: Vec<Spend>,
         outputs: Vec<Output>,
         value_sum: i128,
-        anchor: [u8; 32],
+        anchor: Option<[u8; 32]>,
         bsk: Option<[u8; 32]>,
     ) -> Result<Self, ParseError> {
         let value_sum = ValueSum::from_raw(value_sum);
 
-        let anchor = Anchor::from_bytes(anchor)
-            .into_option()
-            .ok_or(ParseError::InvalidAnchor)?;
+        let anchor_deferred = anchor.is_none();
+
+        let anchor = match anchor {
+            Some(anchor) => Anchor::from_bytes(anchor)
+                .into_option()
+                .ok_or(ParseError::InvalidAnchor)?,
+            None => Anchor::empty_tree(),
+        };
 
         let bsk = bsk
             .map(|b| redjubjub::SigningKey::from_bytes(&b))
             .transpose()
             .map_err(|_| ParseError::InvalidBindingSignatureSigningKey)?;
-
-        let anchor_deferred = false;
 
         Ok(Self {
             spends,

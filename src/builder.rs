@@ -2079,6 +2079,40 @@ mod deferred_anchor_tests {
             .all(|(_, spend)| spend.witness().is_some()));
     }
 
+    /// Parsing a bundle without an anchor keeps it deferred, so a serialization round trip
+    /// cannot make the Prover use the placeholder anchor.
+    #[test]
+    fn parsing_an_absent_anchor_keeps_the_deferral() {
+        let (bundle, _) = deferred_bundle();
+        let parsed = crate::pczt::Bundle::parse(
+            bundle.spends,
+            bundle.outputs,
+            bundle.value_sum.to_raw(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(parsed.anchor_deferred());
+        assert_eq!(parsed.anchor(), &Anchor::empty_tree());
+    }
+
+    /// Parsing a bundle with an anchor yields a bundle whose anchor is fixed.
+    #[test]
+    fn parsing_a_present_anchor_fixes_it() {
+        let (bundle, _) = deferred_bundle();
+        let anchor = Anchor::from(witness().root(Node::from_cmu(&spent_note().cmu())));
+        let parsed = crate::pczt::Bundle::parse(
+            bundle.spends,
+            bundle.outputs,
+            bundle.value_sum.to_raw(),
+            Some(anchor.to_bytes()),
+            None,
+        )
+        .unwrap();
+        assert!(!parsed.anchor_deferred());
+        assert_eq!(parsed.anchor(), &anchor);
+    }
+
     /// An anchored builder computes the same nullifier for the same note at the same
     /// position: deferring the witness does not change what the spend commits to.
     #[test]

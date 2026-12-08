@@ -40,6 +40,9 @@ and this library adheres to Rust's notion of
   use `bls12_381::Scalar`; `EffectsOnly` uses `Option<bls12_381::Scalar>`.
   `SpendDescription::{from_parts, anchor}` use that representation.
 - Authorization mappers that preserve anchors require equal anchor types.
+- `sapling_crypto::pczt::Bundle::parse` takes its `anchor` as an
+  `Option<[u8; 32]>`. An absent anchor yields a bundle whose anchor is deferred
+  (ZIP 374).
 
 ### Fixed
 - `sapling_crypto::zip32::DiversifiableFullViewingKey::decrypt_diversifier` now
