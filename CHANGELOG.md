@@ -33,6 +33,9 @@ and this library adheres to Rust's notion of
   use `bls12_381::Scalar`; `EffectsOnly` uses `Option<bls12_381::Scalar>`.
   `SpendDescription::{from_parts, anchor}` use that representation.
 - Authorization mappers that preserve anchors require equal anchor types.
+- The `multicore` feature now enables the `rayon` dependency. `rayon` depends on
+  `std`, so a build that enables `multicore` must target a platform with `std`,
+  even without the `circuit` feature.
 
 ## [0.9.0] - 2026-09-30
 

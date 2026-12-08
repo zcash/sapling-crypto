@@ -16,6 +16,7 @@ mod tests;
 
 /// The smallest number of proofs that [`read_proofs`] parses in parallel when the
 /// `multicore` feature is enabled.
+#[cfg_attr(not(feature = "multicore"), allow(dead_code))]
 const PARALLEL_PARSE_THRESHOLD: usize = 4;
 
 /// Parses the Groth16 proof of each element of `descriptions`.
