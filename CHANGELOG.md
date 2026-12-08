@@ -39,6 +39,7 @@ and this library adheres to Rust's notion of
   Callers of `sapling_crypto::pczt::Spend::sign` and
   `sapling_crypto::pczt::Spend::apply_signature` must likewise pass the message
   for that spend's index in v7 transactions, rather than a shared message.
+- `sapling_crypto::Node::combine_batch`
 
 ### Changed
 - `bundle::Authorization` requires an `Anchor` associated type. Complete states
@@ -52,6 +53,39 @@ and this library adheres to Rust's notion of
   must agree with the `witness` when both are provided.
 - `sapling_crypto::pczt::Spend::verify_nullifier` reads the note position from
   `position`, falling back to `witness`, so it no longer requires a witness.
+- `multicore` now requires `std` and Rayon, including when `circuit` is disabled.
+  Builds for targets without `std` must disable default features and leave
+  `multicore` disabled.
+- Migrated to `incrementalmerkletree` 0.9.1.
+- Pedersen hashing and Merkle hashing share window tables initialized per
+  generator. Merkle-only workloads initialize about 3 MiB, note commitments
+  about 4 MiB, and maximum-length inputs about 6 MiB, excluding allocator
+  overhead. Outputs are unchanged. The public `PEDERSEN_HASH_EXP_TABLE` remains
+  available, but hashing no longer initializes it. Table construction can
+  increase first-call latency; steady-state hashing avoids that cost.
+- `sapling_crypto::Node` now overrides
+  `incrementalmerkletree::Hashable::combine_pairs`, which the batch methods of
+  `incrementalmerkletree::frontier` (such as `Frontier::append_batch`) call once
+  per tree level. With `multicore` (enabled by default):
+  - A batch of fewer than 64 pairs is hashed on the calling thread and does not
+    touch `rayon`.
+  - A batch of 64 or more pairs is hashed on the current `rayon` thread pool.
+    When the caller is not on a `rayon` worker thread, that is the global pool,
+    and the call creates it if it does not exist yet. A global pool created this
+    way uses rayon's default configuration, and a later
+    `rayon::ThreadPoolBuilder::build_global` call then fails. To choose the
+    pool, call `build_global` first or run the call inside
+    `rayon::ThreadPool::install`. To keep all hashing on the calling thread, disable `multicore`.
+  - Deadlock hazard: code running on a `rayon` worker thread must not hold a
+    lock (for example a mutex around a database connection or wallet) across a
+    wide batch if another task in the same pool can take that lock. While the
+    batch waits for its chunks, rayon lets the worker run other tasks of the
+    pool. If one of them blocks on the lock, the batch never completes and the
+    lock is never released. Switching pools with `ThreadPool::install` does not
+    remove this hazard: the calling worker can still run tasks from its original
+    pool while waiting for the other pool. Release the lock before the call, call
+    from a thread that is not a `rayon` worker, or call `Node::combine_batch`
+    directly without wrapping it in `ThreadPool::install`.
 
 ### Fixed
 - `sapling_crypto::zip32::DiversifiableFullViewingKey::decrypt_diversifier` now
