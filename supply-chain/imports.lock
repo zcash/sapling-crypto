@@ -5,6 +5,10 @@
 version = "0.9.0"
 audited_as = "0.8.0"
 
+[[unpublished.sapling-crypto]]
+version = "0.10.0-pre.0"
+audited_as = "0.9.0"
+
 [[publisher.bellman]]
 version = "0.15.0"
 when = "2026-09-26"
