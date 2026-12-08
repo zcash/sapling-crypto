@@ -553,6 +553,38 @@ impl Circuit<bls12_381::Scalar> for Output {
     }
 }
 
+/// The number of public inputs to the Sapling Spend circuit.
+pub(crate) const SPEND_PUBLIC_INPUT_COUNT: usize = 7;
+
+/// The number of public inputs to the Sapling Output circuit.
+pub(crate) const OUTPUT_PUBLIC_INPUT_COUNT: usize = 5;
+
+/// Reads a Groth16 verifying key for a circuit with `public_input_count` public inputs.
+///
+/// - **Preconditions:** None.
+/// - **Inputs:** `reader` yields the encoding that [`groth16::VerifyingKey::write`]
+///   produces. `public_input_count` is the number of public inputs to the circuit.
+/// - **Outputs:** the verifying key. Returns an error if `reader` returns an error or
+///   ends early, if a point in the encoding is invalid, or if the key is not a key for
+///   a circuit with `public_input_count` public inputs.
+/// - **Side effects:** reads the encoding from `reader`.
+fn read_verifying_key<R: io::Read>(
+    reader: R,
+    public_input_count: usize,
+) -> io::Result<groth16::VerifyingKey<Bls12>> {
+    let vk = groth16::VerifyingKey::<Bls12>::read(reader)?;
+    // A Groth16 verifying key holds one `ic` element for the constant term, and one for
+    // each public input.
+    if vk.ic.len() == public_input_count + 1 {
+        Ok(vk)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "verifying key has the wrong number of public inputs for this circuit",
+        ))
+    }
+}
+
 /// The parameters for the Sapling Spend circuit.
 pub struct SpendParameters(pub(crate) groth16::Parameters<Bls12>);
 
@@ -584,15 +616,32 @@ impl SpendParameters {
 pub struct SpendVerifyingKey(pub(crate) groth16::VerifyingKey<Bls12>);
 
 impl SpendVerifyingKey {
-    /// Reads the verifying key from its encoding.
+    /// Reads the verifying key for the Sapling Spend circuit from its encoding.
     ///
-    /// This lets a verifier load just the verifying key, without the full
-    /// [`SpendParameters`].
+    /// The encoding is the one that [`groth16::VerifyingKey::write`] produces. The
+    /// encoding of [`SpendParameters`] starts with the same bytes.
+    ///
+    /// - **Preconditions:** None.
+    /// - **Inputs:** `reader` yields the encoding of the verifying key.
+    /// - **Outputs:** the verifying key. Returns an error in each of these cases:
+    ///   - `reader` returns an error, or ends before the end of the encoding;
+    ///   - a point in the encoding is not on the curve, or is not in the prime-order
+    ///     subgroup;
+    ///   - the key is not a key for a circuit with 7 public inputs.
+    /// - **Side effects:** reads the encoding from `reader`. On success, leaves any
+    ///   bytes after the encoding unread.
     pub fn read<R: io::Read>(reader: R) -> io::Result<Self> {
-        groth16::VerifyingKey::<Bls12>::read(reader).map(Self)
+        read_verifying_key(reader, SPEND_PUBLIC_INPUT_COUNT).map(Self)
     }
 
-    /// Writes the verifying key in the encoding [`SpendVerifyingKey::read`] accepts.
+    /// Writes the encoding of the verifying key for the Sapling Spend circuit.
+    ///
+    /// The encoding is the one that [`groth16::VerifyingKey::write`] produces.
+    ///
+    /// - **Preconditions:** None.
+    /// - **Inputs:** `writer` receives the encoding.
+    /// - **Outputs:** Returns an error if `writer` returns an error.
+    /// - **Side effects:** writes the encoding to `writer`.
     pub fn write<W: io::Write>(&self, writer: W) -> io::Result<()> {
         self.0.write(writer)
     }
@@ -635,15 +684,32 @@ impl OutputParameters {
 pub struct OutputVerifyingKey(pub(crate) groth16::VerifyingKey<Bls12>);
 
 impl OutputVerifyingKey {
-    /// Reads the verifying key from its encoding.
+    /// Reads the verifying key for the Sapling Output circuit from its encoding.
     ///
-    /// This lets a verifier load just the verifying key, without the full
-    /// [`OutputParameters`].
+    /// The encoding is the one that [`groth16::VerifyingKey::write`] produces. The
+    /// encoding of [`OutputParameters`] starts with the same bytes.
+    ///
+    /// - **Preconditions:** None.
+    /// - **Inputs:** `reader` yields the encoding of the verifying key.
+    /// - **Outputs:** the verifying key. Returns an error in each of these cases:
+    ///   - `reader` returns an error, or ends before the end of the encoding;
+    ///   - a point in the encoding is not on the curve, or is not in the prime-order
+    ///     subgroup;
+    ///   - the key is not a key for a circuit with 5 public inputs.
+    /// - **Side effects:** reads the encoding from `reader`. On success, leaves any
+    ///   bytes after the encoding unread.
     pub fn read<R: io::Read>(reader: R) -> io::Result<Self> {
-        groth16::VerifyingKey::<Bls12>::read(reader).map(Self)
+        read_verifying_key(reader, OUTPUT_PUBLIC_INPUT_COUNT).map(Self)
     }
 
-    /// Writes the verifying key in the encoding [`OutputVerifyingKey::read`] accepts.
+    /// Writes the encoding of the verifying key for the Sapling Output circuit.
+    ///
+    /// The encoding is the one that [`groth16::VerifyingKey::write`] produces.
+    ///
+    /// - **Preconditions:** None.
+    /// - **Inputs:** `writer` receives the encoding.
+    /// - **Outputs:** Returns an error if `writer` returns an error.
+    /// - **Side effects:** writes the encoding to `writer`.
     pub fn write<W: io::Write>(&self, writer: W) -> io::Result<()> {
         self.0.write(writer)
     }
@@ -1100,33 +1166,80 @@ fn test_output_circuit_with_bls12_381() {
     }
 }
 
-#[test]
-fn verifying_key_encoding_round_trip() {
-    use bls12_381::{G1Affine, G2Affine};
+#[cfg(test)]
+mod verifying_key_encoding_tests {
+    use alloc::vec::Vec;
 
-    let vk = groth16::VerifyingKey::<Bls12> {
-        alpha_g1: G1Affine::generator(),
-        beta_g1: G1Affine::generator(),
-        beta_g2: G2Affine::generator(),
-        gamma_g2: G2Affine::generator(),
-        delta_g1: G1Affine::generator(),
-        delta_g2: G2Affine::generator(),
-        ic: vec![G1Affine::generator(); 3],
+    use bls12_381::{Bls12, G1Affine, G1Projective, G2Affine, G2Projective, Scalar};
+
+    use super::{
+        OutputVerifyingKey, SpendVerifyingKey, OUTPUT_PUBLIC_INPUT_COUNT, SPEND_PUBLIC_INPUT_COUNT,
     };
-    let mut encoding = vec![];
-    vk.write(&mut encoding).unwrap();
 
-    let spend_vk = SpendVerifyingKey::read(&encoding[..]).unwrap();
-    let mut spend_encoding = vec![];
-    spend_vk.write(&mut spend_encoding).unwrap();
-    assert!(spend_vk.0 == vk);
-    assert_eq!(spend_encoding, encoding);
+    /// Returns the encoding of a verifying key for a circuit with `public_input_count`
+    /// public inputs. Every point in the key is different from every other point in it.
+    fn encoded_verifying_key(public_input_count: usize) -> Vec<u8> {
+        let g1 = |multiple: u64| G1Affine::from(G1Projective::generator() * Scalar::from(multiple));
+        let g2 = |multiple: u64| G2Affine::from(G2Projective::generator() * Scalar::from(multiple));
+        let vk = groth16::VerifyingKey::<Bls12> {
+            alpha_g1: g1(1),
+            beta_g1: g1(2),
+            beta_g2: g2(1),
+            gamma_g2: g2(2),
+            delta_g1: g1(3),
+            delta_g2: g2(3),
+            ic: (0..=public_input_count as u64).map(|i| g1(4 + i)).collect(),
+        };
+        let mut encoding = Vec::new();
+        vk.write(&mut encoding).unwrap();
+        encoding
+    }
 
-    let output_vk = OutputVerifyingKey::read(&encoding[..]).unwrap();
-    let mut output_encoding = vec![];
-    output_vk.write(&mut output_encoding).unwrap();
-    assert!(output_vk.0 == vk);
-    assert_eq!(output_encoding, encoding);
+    #[test]
+    fn a_spend_verifying_key_is_unchanged_by_a_read_and_a_write() {
+        let encoding = encoded_verifying_key(SPEND_PUBLIC_INPUT_COUNT);
+        let vk = SpendVerifyingKey::read(&encoding[..]).unwrap();
+        let mut written = Vec::new();
+        vk.write(&mut written).unwrap();
+        assert_eq!(written, encoding);
+    }
 
-    assert!(SpendVerifyingKey::read(&encoding[..encoding.len() - 1]).is_err());
+    #[test]
+    fn an_output_verifying_key_is_unchanged_by_a_read_and_a_write() {
+        let encoding = encoded_verifying_key(OUTPUT_PUBLIC_INPUT_COUNT);
+        let vk = OutputVerifyingKey::read(&encoding[..]).unwrap();
+        let mut written = Vec::new();
+        vk.write(&mut written).unwrap();
+        assert_eq!(written, encoding);
+    }
+
+    #[test]
+    fn a_key_for_the_other_circuit_is_rejected() {
+        let spend_encoding = encoded_verifying_key(SPEND_PUBLIC_INPUT_COUNT);
+        let output_encoding = encoded_verifying_key(OUTPUT_PUBLIC_INPUT_COUNT);
+        assert!(SpendVerifyingKey::read(&output_encoding[..]).is_err());
+        assert!(OutputVerifyingKey::read(&spend_encoding[..]).is_err());
+    }
+
+    #[test]
+    fn a_truncated_encoding_is_rejected() {
+        let spend_encoding = encoded_verifying_key(SPEND_PUBLIC_INPUT_COUNT);
+        let output_encoding = encoded_verifying_key(OUTPUT_PUBLIC_INPUT_COUNT);
+        assert!(SpendVerifyingKey::read(&spend_encoding[..spend_encoding.len() - 1]).is_err());
+        assert!(OutputVerifyingKey::read(&output_encoding[..output_encoding.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn an_encoding_with_a_point_off_the_curve_is_rejected() {
+        // The first 96 bytes hold `alpha_g1` as (x, y). A change to the last byte of
+        // `y` gives a pair that is not on the curve.
+        let corrupt = |mut encoding: Vec<u8>| {
+            encoding[95] ^= 1;
+            encoding
+        };
+        let spend_encoding = corrupt(encoded_verifying_key(SPEND_PUBLIC_INPUT_COUNT));
+        let output_encoding = corrupt(encoded_verifying_key(OUTPUT_PUBLIC_INPUT_COUNT));
+        assert!(SpendVerifyingKey::read(&spend_encoding[..]).is_err());
+        assert!(OutputVerifyingKey::read(&output_encoding[..]).is_err());
+    }
 }
