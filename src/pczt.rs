@@ -72,16 +72,9 @@ pub struct Bundle {
 
     /// The Sapling anchor for this transaction.
     ///
-    /// Set by the Creator. While [`Self::anchor_deferred`] holds, this is the empty-tree
-    /// root as a placeholder.
+    /// Set by the Creator.
     pub(crate) anchor: Anchor,
 
-    /// Whether the anchor is deferred to proving time ([ZIP 374]).
-    ///
-    /// Set by a Constructor that defers the anchor, and cleared by an Updater installing
-    /// the real one.
-    ///
-    /// [ZIP 374]: https://zips.z.cash/zip-0374
     #[getset(skip)]
     pub(crate) anchor_deferred: bool,
 
@@ -94,8 +87,11 @@ pub struct Bundle {
 
 impl Bundle {
     /// Whether this bundle's anchor is deferred to proving time ([ZIP 374]): its `anchor`
-    /// is then a placeholder, its spends carry no witness, and a PCZT serializer should emit
-    /// the anchor as absent.
+    /// is then the empty-tree root as a placeholder, its spends carry no witness, and a PCZT
+    /// serializer should emit the anchor as absent.
+    ///
+    /// Set by a Constructor that defers the anchor, and cleared by an Updater installing the
+    /// real one.
     ///
     /// [ZIP 374]: https://zips.z.cash/zip-0374
     pub fn anchor_deferred(&self) -> bool {

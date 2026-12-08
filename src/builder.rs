@@ -201,9 +201,7 @@ impl std::error::Error for Error {}
 pub struct SpendInfo {
     fvk: FullViewingKey,
     note: Note,
-    /// The note's position in the note commitment tree, which its nullifier commits to.
     position: Position,
-    /// The note's Merkle witness, or `None` if it is deferred to proving time (ZIP 374).
     witness: Option<MerklePath>,
     dummy_expsk: Option<ExpandedSpendingKey>,
 }

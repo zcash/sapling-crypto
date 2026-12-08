@@ -37,12 +37,14 @@ impl Bundle {
             .transpose()
             .map_err(|_| ParseError::InvalidBindingSignatureSigningKey)?;
 
+        let anchor_deferred = false;
+
         Ok(Self {
             spends,
             outputs,
             value_sum,
             anchor,
-            anchor_deferred: false,
+            anchor_deferred,
             bsk,
         })
     }
