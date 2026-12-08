@@ -2128,14 +2128,22 @@ mod deferred_anchor_tests {
             spend.nullifier(),
             &spent_note().nf(dfvk.fvk().vk.nk(), POSITION)
         );
+    }
 
-        // The padding spend keeps its own (arbitrary) witness, as in an anchored bundle.
-        assert!(bundle
-            .spends()
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != index)
-            .all(|(_, spend)| spend.witness().is_some()));
+    /// A deferred bundle's padding spend keeps its own (arbitrary) witness, as in an
+    /// anchored bundle: only spends added without one lack it.
+    #[test]
+    fn a_deferred_bundle_keeps_its_padding_spend_witness() {
+        let builder = Builder::new_with_anchor_deferred(
+            Zip212Enforcement::On,
+            BundleType::Transactional {
+                bundle_required: true,
+            },
+        );
+        let (bundle, _) = builder.build_for_pczt(StdRng::seed_from_u64(1)).unwrap();
+        assert!(bundle.anchor_deferred());
+        assert_eq!(bundle.spends().len(), 1);
+        assert!(bundle.spends()[0].witness().is_some());
     }
 
     /// Parsing a bundle without an anchor keeps it deferred, so a serialization round trip
