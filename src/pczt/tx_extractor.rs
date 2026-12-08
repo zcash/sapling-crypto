@@ -17,12 +17,17 @@ impl super::Bundle {
     ///
     /// This is used by the Signer role to produce the transaction sighash.
     ///
+    /// The spends of a bundle whose anchor is deferred ([ZIP 374]) have no anchor, rather
+    /// than the placeholder the bundle carries.
+    ///
     /// [regular `Bundle`]: crate::Bundle
+    /// [ZIP 374]: https://zips.z.cash/zip-0374
     pub fn extract_effects<V: TryFrom<i64>>(
         &self,
     ) -> Result<Option<crate::Bundle<EffectsOnly, V>>, TxExtractorError> {
+        let anchor_deferred = self.anchor_deferred;
         self.to_tx_data(
-            Some,
+            |anchor| (!anchor_deferred).then_some(anchor),
             |_| Ok(()),
             |_| Ok(()),
             |_| Ok(()),
@@ -34,10 +39,17 @@ impl super::Bundle {
     ///
     /// This is used by the Transaction Extractor role to produce the final transaction.
     ///
+    /// Returns [`TxExtractorError::AnchorDeferred`] if the bundle has spends and its anchor
+    /// is still deferred ([ZIP 374]).
+    ///
     /// [regular `Bundle`]: crate::Bundle
+    /// [ZIP 374]: https://zips.z.cash/zip-0374
     pub fn extract<V: TryFrom<i64>>(
         &self,
     ) -> Result<Option<crate::Bundle<Unbound, V>>, TxExtractorError> {
+        if self.anchor_deferred && !self.spends.is_empty() {
+            return Err(TxExtractorError::AnchorDeferred);
+        }
         self.to_tx_data(
             |anchor| anchor,
             |spend| spend.zkproof.ok_or(TxExtractorError::MissingProof),
@@ -125,6 +137,11 @@ impl super::Bundle {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum TxExtractorError {
+    /// The bundle's anchor is deferred ([ZIP 374]); it must be installed through the
+    /// Updater role, and the spends proven against it, before extraction.
+    ///
+    /// [ZIP 374]: https://zips.z.cash/zip-0374
+    AnchorDeferred,
     /// The Transaction Extractor role requires `bsk` to be set.
     MissingBindingSignatureSigningKey,
     /// The Transaction Extractor role requires all `zkproof` fields to be set.
@@ -138,6 +155,12 @@ pub enum TxExtractorError {
 impl fmt::Display for TxExtractorError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            TxExtractorError::AnchorDeferred => {
+                write!(
+                    f,
+                    "the anchor must be installed before the Transaction Extractor role"
+                )
+            }
             TxExtractorError::MissingBindingSignatureSigningKey => {
                 write!(f, "`bsk` must be set for the Transaction Extractor role")
             }

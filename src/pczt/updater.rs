@@ -3,7 +3,7 @@ use core::fmt;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::ProofGenerationKey;
+use crate::{Anchor, MerklePath, ProofGenerationKey};
 
 use super::{Bundle, Output, Spend, Zip32Derivation};
 
@@ -24,6 +24,26 @@ impl Updater<'_> {
     /// Provides read access to the bundle being updated.
     pub fn bundle(&self) -> &Bundle {
         self.0
+    }
+
+    /// Installs the real bundle anchor for a deferred-anchor bundle ([ZIP 374]), replacing
+    /// the empty-tree placeholder and clearing the deferral so the Prover uses this anchor.
+    ///
+    /// Returns [`UpdaterError::AnchorNotDeferred`] if the bundle's anchor is not deferred,
+    /// including when it was already installed, and [`UpdaterError::SpendAlreadyProven`]
+    /// if a spend already has a proof, which commits to the previous anchor.
+    ///
+    /// [ZIP 374]: https://zips.z.cash/zip-0374
+    pub fn set_anchor(&mut self, anchor: Anchor) -> Result<(), UpdaterError> {
+        if !self.0.anchor_deferred {
+            return Err(UpdaterError::AnchorNotDeferred);
+        }
+        if self.0.spends.iter().any(|spend| spend.zkproof.is_some()) {
+            return Err(UpdaterError::SpendAlreadyProven);
+        }
+        self.0.anchor = anchor;
+        self.0.anchor_deferred = false;
+        Ok(())
     }
 
     /// Updates the spend at the given index with information provided in the given
@@ -59,6 +79,28 @@ impl Updater<'_> {
 pub struct SpendUpdater<'a>(&'a mut Spend);
 
 impl SpendUpdater<'_> {
+    /// Installs the Merkle witness for the spent note. Required for a deferred-anchor
+    /// bundle ([ZIP 374]), whose spends are built with no witness; the Prover role requires
+    /// it.
+    ///
+    /// Returns [`UpdaterError::MismatchedWitnessPosition`] if the spend records the note's
+    /// position and the witness is for another one, since the nullifier commits to that
+    /// position.
+    ///
+    /// [ZIP 374]: https://zips.z.cash/zip-0374
+    pub fn set_witness(&mut self, witness: MerklePath) -> Result<(), UpdaterError> {
+        match self.0.position {
+            Some(position) if position != witness.position() => {
+                Err(UpdaterError::MismatchedWitnessPosition)
+            }
+            _ => {
+                self.0.position = Some(witness.position());
+                self.0.witness = Some(witness);
+                Ok(())
+            }
+        }
+    }
+
     /// Sets the proof generation key for this spend.
     ///
     /// Returns an error if the proof generation key does not match the spend.
@@ -106,8 +148,14 @@ impl OutputUpdater<'_> {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum UpdaterError {
+    /// The bundle's anchor is not deferred, so it cannot be replaced.
+    AnchorNotDeferred,
     /// An out-of-bounds index was provided when looking up a spend or output.
     InvalidIndex,
+    /// The provided witness is for a position other than the spent note's.
+    MismatchedWitnessPosition,
+    /// A spend already has a proof, which commits to the bundle's current anchor.
+    SpendAlreadyProven,
     /// The provided `proof_generation_key` does not match the spend.
     WrongProofGenerationKey,
 }
@@ -115,7 +163,25 @@ pub enum UpdaterError {
 impl fmt::Display for UpdaterError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            UpdaterError::AnchorNotDeferred => {
+                write!(
+                    f,
+                    "the bundle's anchor is not deferred, so it cannot be replaced"
+                )
+            }
             UpdaterError::InvalidIndex => write!(f, "Spend or output index is out-of-bounds"),
+            UpdaterError::MismatchedWitnessPosition => {
+                write!(
+                    f,
+                    "the witness is for a position other than the spent note's"
+                )
+            }
+            UpdaterError::SpendAlreadyProven => {
+                write!(
+                    f,
+                    "a spend already has a proof for the bundle's current anchor"
+                )
+            }
             UpdaterError::WrongProofGenerationKey => {
                 write!(f, "`proof_generation_key` does not own the spent note")
             }

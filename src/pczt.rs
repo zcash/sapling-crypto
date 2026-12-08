@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use getset::Getters;
+use incrementalmerkletree::Position;
 use redjubjub::{Binding, SpendAuth};
 use zcash_note_encryption::{EphemeralKeyBytes, OutgoingCipherKey, OUT_CIPHERTEXT_SIZE};
 use zip32::ChildIndex;
@@ -75,6 +76,9 @@ pub struct Bundle {
     /// Set by the Creator.
     pub(crate) anchor: Anchor,
 
+    #[getset(skip)]
+    pub(crate) anchor_deferred: bool,
+
     /// The Sapling binding signature signing key.
     ///
     /// - This is `None` until it is set by the IO Finalizer.
@@ -83,6 +87,21 @@ pub struct Bundle {
 }
 
 impl Bundle {
+    /// Whether this bundle's anchor is deferred to proving time ([ZIP 374]): its `anchor`
+    /// is then the empty-tree root as a placeholder, each spend that was added with
+    /// [`Builder::add_spend_unwitnessed`] has no witness, and a PCZT serializer should emit
+    /// the anchor as absent.
+    ///
+    /// [`Builder::add_spend_unwitnessed`]: crate::builder::Builder::add_spend_unwitnessed
+    ///
+    /// Set by a Constructor that defers the anchor, or by [`Bundle::parse`] given an absent
+    /// anchor, and cleared by an Updater installing the real one.
+    ///
+    /// [ZIP 374]: https://zips.z.cash/zip-0374
+    pub fn anchor_deferred(&self) -> bool {
+        self.anchor_deferred
+    }
+
     /// Returns a mutable reference to the spends in this bundle.
     ///
     /// This is used by Signers to apply signatures with [`Spend::sign`].
@@ -158,6 +177,9 @@ pub struct Spend {
     /// - This is required by the Prover.
     pub(crate) proof_generation_key: Option<ProofGenerationKey>,
 
+    #[getset(skip)]
+    pub(crate) position: Option<Position>,
+
     /// A witness from the note to the bundle's anchor.
     ///
     /// - This is set by the Updater.
@@ -185,6 +207,20 @@ pub struct Spend {
 
     /// Proprietary fields related to the note being spent.
     pub(crate) proprietary: BTreeMap<String, Vec<u8>>,
+}
+
+impl Spend {
+    /// The position of the spent note in the note commitment tree, which its nullifier
+    /// commits to.
+    ///
+    /// Set by the Constructor, including for a spend whose witness is deferred to proving
+    /// time ([ZIP 374]), so that a Signer can verify the nullifier before the witness
+    /// exists. When `witness` is also set, its position is this one.
+    ///
+    /// [ZIP 374]: https://zips.z.cash/zip-0374
+    pub fn position(&self) -> Option<Position> {
+        self.position
+    }
 }
 
 /// Information about a Sapling output within a transaction.

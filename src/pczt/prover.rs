@@ -4,7 +4,8 @@ use rand::{CryptoRng, Rng};
 
 use crate::{
     prover::{OutputProver, SpendProver},
-    Note, Rseed,
+    value::NoteValue,
+    Anchor, Node, Note, Rseed,
 };
 
 impl super::Bundle {
@@ -19,6 +20,13 @@ impl super::Bundle {
         S: SpendProver,
         O: OutputProver,
     {
+        // A deferred-anchor bundle still carries the empty-tree placeholder as its anchor;
+        // the real anchor must first be installed through the Updater role, which clears
+        // the deferral. Proving against the placeholder would produce invalid proofs.
+        if self.anchor_deferred && !self.spends.is_empty() {
+            return Err(ProverError::AnchorDeferred);
+        }
+
         for spend in &mut self.spends {
             let proof_generation_key = spend
                 .proof_generation_key
@@ -39,6 +47,13 @@ impl super::Bundle {
                 .ok_or(ProverError::MissingValueCommitTrapdoor)?;
 
             let merkle_path = spend.witness.clone().ok_or(ProverError::MissingWitness)?;
+
+            // The Spend circuit does not constrain the anchor of a zero-valued note.
+            if note.value() != NoteValue::ZERO
+                && Anchor::from(merkle_path.root(Node::from_cmu(&note.cmu()))) != self.anchor
+            {
+                return Err(ProverError::WitnessAnchorMismatch);
+            }
 
             let circuit = S::prepare_circuit(
                 proof_generation_key,
@@ -90,6 +105,11 @@ impl super::Bundle {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ProverError {
+    /// The bundle's anchor is deferred ([ZIP 374]); it must be installed through the
+    /// Updater role before proving.
+    ///
+    /// [ZIP 374]: https://zips.z.cash/zip-0374
+    AnchorDeferred,
     /// The `recipient` field has an invalid diversifier.
     ///
     /// This should instead present as a [`ParseError::InvalidRecipient`] earlier on when
@@ -111,11 +131,16 @@ pub enum ProverError {
     MissingValueCommitTrapdoor,
     /// The Prover role requires all `witness` fields to be set.
     MissingWitness,
+    /// A spend's `witness` does not root its note to the bundle's anchor.
+    WitnessAnchorMismatch,
 }
 
 impl fmt::Display for ProverError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            ProverError::AnchorDeferred => {
+                write!(f, "the anchor must be installed before the Prover role")
+            }
             ProverError::InvalidDiversifier => {
                 write!(f, "`recipient` has invalid diversifier")
             }
@@ -138,6 +163,12 @@ impl fmt::Display for ProverError {
                 write!(f, "`rcv` must be set for the Prover role")
             }
             ProverError::MissingWitness => write!(f, "`witness` must be set for the Prover role"),
+            ProverError::WitnessAnchorMismatch => {
+                write!(
+                    f,
+                    "a spend's `witness` does not root its note to the anchor"
+                )
+            }
         }
     }
 }
