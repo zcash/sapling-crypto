@@ -35,6 +35,11 @@ and this library adheres to Rust's notion of
   `SpendDescription::{from_parts, anchor}` use that representation.
 - Authorization mappers that preserve anchors require equal anchor types.
 
+### Fixed
+- `sapling_crypto::zip32::DiversifiableFullViewingKey::decrypt_diversifier` now
+  returns `Some((j, Scope::Internal))` for internal (change) addresses. It
+  previously returned `None` for every internal address.
+
 ## [0.9.0] - 2026-09-30
 
 ### Changed
