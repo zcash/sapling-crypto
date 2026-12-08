@@ -8,6 +8,7 @@ and this library adheres to Rust's notion of
 ## [Unreleased]
 
 ### Added
+- `sapling_crypto::circuit::{SpendVerifyingKey, OutputVerifyingKey}::{read, write}`
 - `sapling_crypto::Bundle::{map_authorization_with_anchor, try_map_authorization_with_anchor}`
 - `sapling_crypto::Bundle::prepare_with_sighashes`
 - `sapling_crypto::Bundle::apply_signatures_with_sighashes`
