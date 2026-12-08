@@ -718,6 +718,7 @@ impl Builder {
         note: Note,
         merkle_path: MerklePath,
     ) -> Result<(), Error> {
+        self.ensure_spends_allowed()?;
         let anchor = match self.anchor {
             BuilderAnchor::Fixed(anchor) => anchor,
             BuilderAnchor::Deferred => return Err(Error::AnchorDeferred),
@@ -747,19 +748,23 @@ impl Builder {
         note: Note,
         position: Position,
     ) -> Result<(), Error> {
+        self.ensure_spends_allowed()?;
         if let BuilderAnchor::Fixed(_) = self.anchor {
             return Err(Error::WitnessRequired);
         }
         self.push_spend(SpendInfo::unwitnessed(fvk, note, position))
     }
 
-    /// Adds `spend` to the bundle, if its type permits spends and the value balance stays
-    /// in range.
-    fn push_spend(&mut self, spend: SpendInfo) -> Result<(), Error> {
-        if let BundleType::Coinbase = self.bundle_type {
-            return Err(Error::BundleTypeNotSatisfiable);
+    /// Refuses a spend on a coinbase bundle, before any check that depends on the spend.
+    fn ensure_spends_allowed(&self) -> Result<(), Error> {
+        match self.bundle_type {
+            BundleType::Coinbase => Err(Error::BundleTypeNotSatisfiable),
+            BundleType::Transactional { .. } => Ok(()),
         }
+    }
 
+    /// Adds `spend` to the bundle, if the value balance stays in range.
+    fn push_spend(&mut self, spend: SpendInfo) -> Result<(), Error> {
         self.value_balance = (self.value_balance + spend.value()).ok_or(Error::InvalidAmount)?;
         self.try_value_balance::<i64>()?;
 
@@ -2050,6 +2055,29 @@ mod deferred_anchor_tests {
                 spent_note(),
                 Position::from(POSITION)
             ),
+            Err(Error::BundleTypeNotSatisfiable)
+        );
+    }
+
+    /// A coinbase bundle refuses every spend with the same error, before checking the
+    /// spend's witness against the anchor or the builder's deferral.
+    #[test]
+    fn a_coinbase_bundle_refuses_spends_before_checking_their_anchor() {
+        let dfvk = spending_key().to_diversifiable_full_viewing_key();
+        let mut anchored = Builder::new(
+            Zip212Enforcement::On,
+            BundleType::Coinbase,
+            Anchor::empty_tree(),
+        );
+        assert_eq!(
+            anchored.add_spend(dfvk.fvk().clone(), spent_note(), witness()),
+            Err(Error::BundleTypeNotSatisfiable)
+        );
+
+        let mut deferred =
+            Builder::new_with_anchor_deferred(Zip212Enforcement::On, BundleType::Coinbase);
+        assert_eq!(
+            deferred.add_spend(dfvk.fvk().clone(), spent_note(), witness()),
             Err(Error::BundleTypeNotSatisfiable)
         );
     }
