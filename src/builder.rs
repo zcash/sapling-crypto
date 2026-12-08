@@ -149,6 +149,9 @@ pub enum Error {
     /// The bundle's anchor is fixed at build time, so a spend must carry its witness
     /// ([`Builder::add_spend`]).
     WitnessRequired,
+    /// The note's position lies beyond the note commitment tree, which holds
+    /// 2^[`NOTE_COMMITMENT_TREE_DEPTH`] leaves.
+    PositionOutOfRange,
     SpendProof,
     /// The bundle being constructed violated the construction rules for the requested bundle type.
     BundleTypeNotSatisfiable,
@@ -184,6 +187,9 @@ impl fmt::Display for Error {
                 f,
                 "The bundle's anchor is fixed, so spends must carry their Merkle witness"
             ),
+            Error::PositionOutOfRange => {
+                write!(f, "The note's position lies beyond the note commitment tree")
+            }
             Error::SpendProof => write!(f, "Failed to create Sapling spend proof"),
             Error::BundleTypeNotSatisfiable => {
                 f.write_str("Bundle structure did not conform to requested bundle type.")
@@ -741,7 +747,8 @@ impl Builder {
     /// check [`Self::add_spend`] performs is left to the point where both are installed.
     ///
     /// Returns [`Error::WitnessRequired`] if this builder's anchor is fixed (use
-    /// [`Self::add_spend`]).
+    /// [`Self::add_spend`]), and [`Error::PositionOutOfRange`] if `position` lies beyond
+    /// the note commitment tree, as no witness could then be installed.
     pub fn add_spend_unwitnessed(
         &mut self,
         fvk: FullViewingKey,
@@ -751,6 +758,9 @@ impl Builder {
         self.ensure_spends_allowed()?;
         if let BuilderAnchor::Fixed(_) = self.anchor {
             return Err(Error::WitnessRequired);
+        }
+        if u64::from(position) >> NOTE_COMMITMENT_TREE_DEPTH != 0 {
+            return Err(Error::PositionOutOfRange);
         }
         self.push_spend(SpendInfo::unwitnessed(fvk, note, position))
     }
@@ -2056,6 +2066,26 @@ mod deferred_anchor_tests {
                 Position::from(POSITION)
             ),
             Err(Error::BundleTypeNotSatisfiable)
+        );
+    }
+
+    /// A position beyond the note commitment tree is refused, as no witness could reach it.
+    #[test]
+    fn a_position_beyond_the_tree_is_refused() {
+        let dfvk = spending_key().to_diversifiable_full_viewing_key();
+        let mut builder =
+            Builder::new_with_anchor_deferred(Zip212Enforcement::On, BundleType::DEFAULT);
+        let last = (1u64 << NOTE_COMMITMENT_TREE_DEPTH) - 1;
+        builder
+            .add_spend_unwitnessed(dfvk.fvk().clone(), spent_note(), Position::from(last))
+            .unwrap();
+        assert_eq!(
+            builder.add_spend_unwitnessed(
+                dfvk.fvk().clone(),
+                spent_note(),
+                Position::from(last + 1)
+            ),
+            Err(Error::PositionOutOfRange)
         );
     }
 
