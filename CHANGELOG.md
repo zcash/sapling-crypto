@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.10.0-pre.0] - 2026-12-08
+
 ### Added
 - `sapling_crypto::circuit::{SpendVerifyingKey, OutputVerifyingKey}::{read, write}`
 - `sapling_crypto::builder::Builder::{new_with_anchor_deferred, add_spend_unwitnessed}`
@@ -40,12 +42,17 @@ and this library adheres to Rust's notion of
   `sapling_crypto::pczt::Spend::apply_signature` must likewise pass the message
   for that spend's index in v7 transactions, rather than a shared message.
 - `sapling_crypto::Node::combine_batch`
+- `impl {Clone, Copy} for sapling_crypto::bundle::EffectsOnly`
 
 ### Changed
+- Migrated to `incrementalmerkletree 0.9.1`.
 - `bundle::Authorization` requires an `Anchor` associated type. Complete states
   use `bls12_381::Scalar`; `EffectsOnly` uses `Option<bls12_381::Scalar>`.
   `SpendDescription::{from_parts, anchor}` use that representation.
-- Authorization mappers that preserve anchors require equal anchor types.
+- `sapling_crypto::Bundle::{map_authorization, try_map_authorization}` require
+  the target authorization's `Anchor` type to equal the source's. To change the
+  anchor representation, use `map_authorization_with_anchor` or
+  `try_map_authorization_with_anchor`.
 - `sapling_crypto::pczt::Bundle::parse` takes its `anchor` as an
   `Option<[u8; 32]>`. An absent anchor yields a bundle whose anchor is deferred
   (ZIP 374).
@@ -56,7 +63,6 @@ and this library adheres to Rust's notion of
 - `multicore` now requires `std` and Rayon, including when `circuit` is disabled.
   Builds for targets without `std` must disable default features and leave
   `multicore` disabled.
-- Migrated to `incrementalmerkletree` 0.9.1.
 - Pedersen hashing and Merkle hashing share window tables initialized per
   generator. Merkle-only workloads initialize about 3 MiB, note commitments
   about 4 MiB, and maximum-length inputs about 6 MiB, excluding allocator
