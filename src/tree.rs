@@ -116,12 +116,6 @@ impl Node {
         self.0.to_repr()
     }
 
-    /// Returns the wrapped value
-    #[cfg(feature = "circuit")]
-    pub(crate) fn inner(&self) -> &jubjub::Base {
-        &self.0
-    }
-
     /// Hashes same-level node pairs together, sharing one inversion across the batch.
     ///
     /// Every pair is evaluated at `level`. As with [`Hashable::combine`], the caller is

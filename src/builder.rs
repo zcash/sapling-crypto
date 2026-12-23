@@ -1768,7 +1768,7 @@ pub(crate) mod testing {
                         .zip(commitment_trees.first())
                         .map_or_else(Anchor::empty_tree, |(note, tree)| {
                             let node = Node::from_cmu(&note.cmu());
-                            Anchor::from(*tree.root(node).inner())
+                            Anchor::from(tree.root(node))
                         });
                     let mut builder = Builder::new(zip212_enforcement, BundleType::DEFAULT, anchor);
                     let mut rng = StdRng::from_seed(rng_seed);
