@@ -10,6 +10,7 @@ and this library adheres to Rust's notion of
 ### Added
 - `sapling_crypto::builder::Padding`
 - `sapling_crypto::builder::Builder::{with_padding, bundle_counts}`
+- `sapling_crypto::testing::arb_anchor`
 
 ### Fixed
 - `sapling_crypto::builder::Builder::build` and `sapling_crypto::builder::bundle`
