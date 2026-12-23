@@ -62,8 +62,10 @@ pub use verifier::{BatchValidator, SaplingVerificationContext};
 #[cfg_attr(docsrs, doc(cfg(feature = "test-dependencies")))]
 pub mod testing {
     pub use super::{
-        address::testing::arb_payment_address, keys::testing::arb_incoming_viewing_key,
-        note::testing::arb_note, tree::testing::arb_node,
+        address::testing::arb_payment_address,
+        keys::testing::arb_incoming_viewing_key,
+        note::testing::arb_note,
+        tree::testing::{arb_anchor, arb_node},
     };
 }
 
