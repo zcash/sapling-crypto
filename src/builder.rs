@@ -117,6 +117,64 @@ impl BundleType {
     }
 }
 
+/// The minimum numbers of spends and outputs that a [`Builder`] pads a non-empty transactional
+/// bundle to, with dummies.
+///
+/// This applies on top of the padding of the [`BundleType`], so it can only add dummies. It lets
+/// transactions with different numbers of genuine spends and outputs have the same shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Padding {
+    min_spends: usize,
+    min_outputs: usize,
+}
+
+impl Padding {
+    /// Only the padding that the [`BundleType`] prescribes.
+    pub const NONE: Padding = Padding::new(0, 0);
+
+    /// Pads to at least `min_spends` spends and `min_outputs` outputs.
+    pub const fn new(min_spends: usize, min_outputs: usize) -> Self {
+        Padding {
+            min_spends,
+            min_outputs,
+        }
+    }
+
+    /// The minimum number of spends.
+    pub const fn min_spends(&self) -> usize {
+        self.min_spends
+    }
+
+    /// The minimum number of outputs.
+    pub const fn min_outputs(&self) -> usize {
+        self.min_outputs
+    }
+
+    /// The numbers of spends and outputs of a bundle of type `bundle_type` with this padding,
+    /// given the numbers of genuine ones.
+    fn bundle_counts(
+        &self,
+        bundle_type: BundleType,
+        requested_spends: usize,
+        requested_outputs: usize,
+    ) -> Result<(usize, usize), Error> {
+        let spends = bundle_type
+            .num_spends(requested_spends)
+            .map_err(|_| Error::BundleTypeNotSatisfiable)?;
+        let outputs = bundle_type
+            .num_outputs(requested_spends, requested_outputs)
+            .map_err(|_| Error::BundleTypeNotSatisfiable)?;
+        let is_empty = spends == 0 && outputs == 0;
+        Ok(match bundle_type {
+            BundleType::Transactional { .. } if !is_empty => (
+                core::cmp::max(spends, self.min_spends),
+                core::cmp::max(outputs, self.min_outputs),
+            ),
+            BundleType::Transactional { .. } | BundleType::Coinbase => (spends, outputs),
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -202,6 +260,13 @@ impl fmt::Display for Error {
 #[cfg(feature = "std")]
 impl std::error::Error for Error {}
 
+/// Whether `witness` roots `note` to `anchor`. This always holds for a zero-valued note, such as
+/// that of a dummy spend, because the Spend circuit does not constrain its anchor.
+fn is_valid_witness(note: &Note, witness: &MerklePath, anchor: &Anchor) -> bool {
+    note.value() == NoteValue::ZERO
+        || &Anchor::from(witness.root(Node::from_cmu(&note.cmu()))) == anchor
+}
+
 /// A struct containing the information necessary to add a spend to a bundle.
 #[derive(Debug, Clone)]
 pub struct SpendInfo {
@@ -267,17 +332,13 @@ impl SpendInfo {
         }
     }
 
-    /// Whether this spend's witness roots to `anchor`. A zero-valued note, whose anchor the
-    /// Spend circuit does not constrain, always matches, as does a spend whose witness is
-    /// deferred: its consistency with the anchor is checked once both are installed.
+    /// Whether this spend's witness is valid for `anchor`, as [`is_valid_witness`] defines it. A
+    /// spend whose witness is deferred always matches: its consistency with the anchor is checked
+    /// once both are installed.
     fn has_matching_anchor(&self, anchor: &Anchor) -> bool {
         match &self.witness {
-            _ if self.note.value() == NoteValue::ZERO => true,
             None => true,
-            Some(witness) => {
-                let node = Node::from_cmu(&self.note.cmu());
-                &Anchor::from(witness.root(node)) == anchor
-            }
+            Some(witness) => is_valid_witness(&self.note, witness, anchor),
         }
     }
 
@@ -327,10 +388,16 @@ impl PreparedSpendInfo {
         (cv, nullifier, rk, alpha)
     }
 
+    /// Builds the spend against `anchor`, the anchor of its bundle.
+    ///
+    /// Returns [`Error::AnchorMismatch`] if the witness is not valid for `anchor`, as
+    /// [`is_valid_witness`] defines it. The witness of a dummy spend is random, but its note is
+    /// zero-valued, so it is valid for any anchor.
     #[cfg(feature = "circuit")]
     fn build<Pr: SpendProver, R: Rng>(
         self,
         proof_generation_key: Option<ProofGenerationKey>,
+        anchor: Anchor,
         rng: R,
     ) -> Result<SpendDescription<InProgress<Unproven, Unsigned>>, Error> {
         let proof_generation_key = match (proof_generation_key, self.dummy_expsk.as_ref()) {
@@ -344,12 +411,12 @@ impl PreparedSpendInfo {
         }
 
         let merkle_path = self.witness.clone().ok_or(Error::AnchorDeferred)?;
+        if !is_valid_witness(&self.note, &merkle_path, &anchor) {
+            return Err(Error::AnchorMismatch);
+        }
         let (cv, nullifier, rk, alpha) = self.build_inner(rng);
 
-        // Construct the value commitment.
-        let node = Node::from_cmu(&self.note.cmu());
-        let anchor = *merkle_path.root(node).inner();
-
+        let anchor = anchor.inner();
         let ak = self.fvk.vk.ak().clone();
 
         let zkproof = Pr::prepare_circuit(
@@ -634,6 +701,7 @@ pub struct Builder {
     outputs: Vec<OutputInfo>,
     zip212_enforcement: Zip212Enforcement,
     bundle_type: BundleType,
+    padding: Padding,
     anchor: BuilderAnchor,
 }
 
@@ -649,6 +717,7 @@ impl Builder {
             outputs: vec![],
             zip212_enforcement,
             bundle_type,
+            padding: Padding::NONE,
             anchor: BuilderAnchor::Fixed(anchor),
         }
     }
@@ -675,6 +744,33 @@ impl Builder {
             anchor: BuilderAnchor::Deferred,
             ..Self::new(zip212_enforcement, bundle_type, Anchor::empty_tree())
         }
+    }
+
+    /// Pads the bundle to the minimum numbers of spends and outputs of `padding`.
+    ///
+    /// A dummy spend is proved against the anchor of the bundle, as a genuine one is. If
+    /// `padding` requires spends, the anchor must therefore be valid on chain even for a bundle
+    /// with no genuine spend: [`Anchor::empty_tree`] is not.
+    ///
+    /// Returns [`Error::BundleTypeNotSatisfiable`] for a coinbase bundle, which is never padded.
+    pub fn with_padding(mut self, padding: Padding) -> Result<Self, Error> {
+        match self.bundle_type {
+            BundleType::Transactional { .. } => {
+                self.padding = padding;
+                Ok(self)
+            }
+            BundleType::Coinbase => Err(Error::BundleTypeNotSatisfiable),
+        }
+    }
+
+    /// The numbers of spends and of outputs, in that order, that the built bundle will have,
+    /// dummies included.
+    ///
+    /// Returns [`Error::BundleTypeNotSatisfiable`] if the bundle type does not allow the spends
+    /// and outputs added so far.
+    pub fn bundle_counts(&self) -> Result<(usize, usize), Error> {
+        self.padding
+            .bundle_counts(self.bundle_type, self.spends.len(), self.outputs.len())
     }
 
     /// The anchor the built bundle carries: the fixed anchor, or the empty-tree root as a
@@ -815,9 +911,10 @@ impl Builder {
             BuilderAnchor::Fixed(anchor) => anchor,
             BuilderAnchor::Deferred => return Err(Error::AnchorDeferred),
         };
-        bundle::<SP, OP, _, _>(
+        padded_bundle::<SP, OP, _, _>(
             rng,
             self.bundle_type,
+            self.padding,
             self.zip212_enforcement,
             anchor,
             self.spends,
@@ -841,6 +938,7 @@ impl Builder {
             Zip212Enforcement::On => build_bundle(
                 rng,
                 self.bundle_type,
+                self.padding,
                 Zip212Enforcement::On,
                 anchor,
                 self.spends,
@@ -885,9 +983,35 @@ pub fn bundle<SP: SpendProver, OP: OutputProver, R: Rng, V: TryFrom<i64>>(
     outputs: Vec<OutputInfo>,
     extsks: &[ExtendedSpendingKey],
 ) -> Result<Option<(UnauthorizedBundle<V>, SaplingMetadata)>, Error> {
+    padded_bundle::<SP, OP, _, _>(
+        rng,
+        bundle_type,
+        Padding::NONE,
+        zip212_enforcement,
+        anchor,
+        spends,
+        outputs,
+        extsks,
+    )
+}
+
+/// Constructs a bundle as [`bundle`] does, with additional `padding`.
+#[cfg(feature = "circuit")]
+#[allow(clippy::too_many_arguments)]
+fn padded_bundle<SP: SpendProver, OP: OutputProver, R: Rng, V: TryFrom<i64>>(
+    rng: R,
+    bundle_type: BundleType,
+    padding: Padding,
+    zip212_enforcement: Zip212Enforcement,
+    anchor: Anchor,
+    spends: Vec<SpendInfo>,
+    outputs: Vec<OutputInfo>,
+    extsks: &[ExtendedSpendingKey],
+) -> Result<Option<(UnauthorizedBundle<V>, SaplingMetadata)>, Error> {
     build_bundle(
         rng,
         bundle_type,
+        padding,
         zip212_enforcement,
         anchor,
         spends,
@@ -919,7 +1043,7 @@ pub fn bundle<SP: SpendProver, OP: OutputProver, R: Rng, V: TryFrom<i64>>(
                             })
                         })
                         .flatten();
-                    a.build::<SP, _>(proof_generation_key, &mut rng)
+                    a.build::<SP, _>(proof_generation_key, anchor, &mut rng)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let shielded_outputs = output_infos
@@ -955,9 +1079,11 @@ pub fn bundle<SP: SpendProver, OP: OutputProver, R: Rng, V: TryFrom<i64>>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_bundle<B, R: Rng>(
     mut rng: R,
     bundle_type: BundleType,
+    padding: Padding,
     zip212_enforcement: Zip212Enforcement,
     anchor: Anchor,
     spends: Vec<SpendInfo>,
@@ -986,14 +1112,10 @@ fn build_bundle<B, R: Rng>(
     }
 
     let requested_spend_count = spends.len();
-    let bundle_spend_count = bundle_type
-        .num_spends(requested_spend_count)
-        .map_err(|_| Error::BundleTypeNotSatisfiable)?;
-
     let requested_output_count = outputs.len();
-    let bundle_output_count = bundle_type
-        .num_outputs(spends.len(), requested_output_count)
-        .map_err(|_| Error::BundleTypeNotSatisfiable)?;
+    let (bundle_spend_count, bundle_output_count) =
+        padding.bundle_counts(bundle_type, requested_spend_count, requested_output_count)?;
+    assert!(requested_spend_count <= bundle_spend_count);
     assert!(requested_output_count <= bundle_output_count);
 
     // Set up the transaction metadata that will be used to record how
@@ -1533,6 +1655,42 @@ impl<V> Bundle<InProgress<Proven, PartiallyAuthorized>, V> {
     }
 }
 
+/// Setup that the test modules of this file share.
+#[cfg(test)]
+mod test_setup {
+    use incrementalmerkletree::{Hashable, Position};
+
+    use crate::{
+        keys::FullViewingKey, note_encryption::Zip212Enforcement, zip32::ExtendedSpendingKey,
+        Anchor, MerklePath, Node, Note, NOTE_COMMITMENT_TREE_DEPTH,
+    };
+
+    use super::{Builder, BundleType};
+
+    /// A builder whose anchor is deferred.
+    pub(super) fn deferred_builder(bundle_type: BundleType) -> Builder {
+        Builder::new_with_anchor_deferred(Zip212Enforcement::On, bundle_type)
+    }
+
+    pub(super) fn full_viewing_key(extsk: &ExtendedSpendingKey) -> FullViewingKey {
+        extsk.to_diversifiable_full_viewing_key().fvk().clone()
+    }
+
+    /// A witness at `position` whose siblings are all empty leaves; its root is arbitrary.
+    pub(super) fn arbitrary_witness(position: u64) -> MerklePath {
+        MerklePath::from_parts(
+            vec![Node::empty_leaf(); NOTE_COMMITMENT_TREE_DEPTH.into()],
+            Position::from(position),
+        )
+        .unwrap()
+    }
+
+    /// The anchor that `witness` roots `note` to.
+    pub(super) fn anchor_of(note: &Note, witness: &MerklePath) -> Anchor {
+        Anchor::from(witness.root(Node::from_cmu(&note.cmu())))
+    }
+}
+
 #[cfg(all(feature = "circuit", any(test, feature = "test-dependencies")))]
 pub(crate) mod testing {
     use core::fmt;
@@ -1543,30 +1701,40 @@ pub(crate) mod testing {
 
     use crate::{
         bundle::{Authorized, Bundle},
+        note::testing::arb_positive_note,
         note_encryption::Zip212Enforcement,
-        testing::{arb_node, arb_note},
-        value::testing::arb_positive_note_value,
-        zip32::testing::arb_extended_spending_key,
+        testing::arb_node,
+        zip32::{testing::arb_extended_spending_key, ExtendedSpendingKey},
         Anchor, Node,
     };
     use incrementalmerkletree::{
         frontier::testing::arb_commitment_tree, witness::IncrementalWitness,
     };
 
-    use super::{Builder, BundleType};
+    use super::{Builder, BundleType, InProgress, Proven, Unsigned};
 
     #[cfg(feature = "circuit")]
     use crate::prover::mock::{MockOutputProver, MockSpendProver};
 
     #[cfg(test)]
     use {
-        crate::{
-            keys::SpendAuthorizingKey, value::NoteValue, zip32::ExtendedSpendingKey, MerklePath,
-            Note, Rseed, NOTE_COMMITMENT_TREE_DEPTH,
-        },
-        incrementalmerkletree::{Hashable, Position},
+        super::test_setup::arbitrary_witness,
+        crate::{keys::SpendAuthorizingKey, value::NoteValue, Note, Rseed},
         zip32::DiversifierIndex,
     };
+
+    /// Builds a non-empty bundle, and proves it with the mock provers.
+    pub(crate) fn prove_with_mocks<V: TryFrom<i64>>(
+        builder: Builder,
+        extsks: &[ExtendedSpendingKey],
+        rng: &mut StdRng,
+    ) -> Bundle<InProgress<Proven, Unsigned>, V> {
+        let (bundle, _) = builder
+            .build::<MockSpendProver, MockOutputProver, _, _>(extsks, &mut *rng)
+            .unwrap()
+            .unwrap();
+        bundle.create_proofs(&MockSpendProver, &MockOutputProver, rng, ())
+    }
 
     #[allow(dead_code)]
     #[cfg(feature = "circuit")]
@@ -1578,10 +1746,7 @@ pub(crate) mod testing {
             .prop_flat_map(move |n_notes| {
                 (
                     arb_extended_spending_key(),
-                    vec(
-                        arb_positive_note_value(max_money / 10000).prop_flat_map(arb_note),
-                        n_notes,
-                    ),
+                    vec(arb_positive_note(max_money / 10000), n_notes),
                     vec(
                         arb_commitment_tree::<_, _, 32>(n_notes, arb_node()).prop_map(|t| {
                             IncrementalWitness::from_tree(t)
@@ -1615,18 +1780,7 @@ pub(crate) mod testing {
                         builder.add_spend(dfvk.fvk().clone(), note, path).unwrap();
                     }
 
-                    let (bundle, _) = builder
-                        .build::<MockSpendProver, MockOutputProver, _, _>(
-                            core::slice::from_ref(&extsk),
-                            &mut rng,
-                        )
-                        .unwrap()
-                        .unwrap();
-
-                    let bundle =
-                        bundle.create_proofs(&MockSpendProver, &MockOutputProver, &mut rng, ());
-
-                    bundle
+                    prove_with_mocks(builder, core::slice::from_ref(&extsk), &mut rng)
                         .apply_signatures(
                             &mut rng,
                             fake_sighash_bytes,
@@ -1641,7 +1795,7 @@ pub(crate) mod testing {
     /// the returned spend authorizing key.
     #[cfg(test)]
     pub(crate) fn proven_two_spend_bundle() -> (
-        Bundle<super::InProgress<super::Proven, super::Unsigned>, i64>,
+        Bundle<InProgress<Proven, Unsigned>, i64>,
         SpendAuthorizingKey,
     ) {
         let extsk = ExtendedSpendingKey::master(&[]).unwrap();
@@ -1655,8 +1809,14 @@ pub(crate) mod testing {
     #[cfg(test)]
     pub(crate) fn proven_two_spend_bundle_with_keys(
         extsks: &[ExtendedSpendingKey; 2],
-    ) -> Bundle<super::InProgress<super::Proven, super::Unsigned>, i64> {
+    ) -> Bundle<InProgress<Proven, Unsigned>, i64> {
         let mut rng = StdRng::seed_from_u64(0);
+        prove_with_mocks(two_spend_builder(extsks), extsks, &mut rng)
+    }
+
+    /// A builder with two spends of zero-valued notes, each controlled by one of `extsks`.
+    #[cfg(test)]
+    pub(crate) fn two_spend_builder(extsks: &[ExtendedSpendingKey; 2]) -> Builder {
         let mut builder = Builder::new(
             Zip212Enforcement::On,
             BundleType::DEFAULT,
@@ -1668,19 +1828,11 @@ pub(crate) mod testing {
             let address = dfvk.find_address(DiversifierIndex::from(i)).unwrap().1;
             let note =
                 Note::from_parts(address, NoteValue::ZERO, Rseed::AfterZip212([i as u8; 32]));
-            let path = MerklePath::from_parts(
-                vec![Node::empty_leaf(); NOTE_COMMITMENT_TREE_DEPTH.into()],
-                Position::from(u64::from(i)),
-            )
-            .unwrap();
+            let path = arbitrary_witness(u64::from(i));
             builder.add_spend(dfvk.fvk().clone(), note, path).unwrap();
         }
 
-        let (bundle, _) = builder
-            .build::<MockSpendProver, MockOutputProver, _, _>(extsks, &mut rng)
-            .unwrap()
-            .unwrap();
-        bundle.create_proofs(&MockSpendProver, &MockOutputProver, &mut rng, ())
+        builder
     }
 }
 
@@ -1697,6 +1849,7 @@ mod tests {
         bundle::{Authorized, Bundle, SpendDescription},
         prover::mock::MockSpendProver,
         zip32::ExtendedSpendingKey,
+        Anchor,
     };
 
     use super::{
@@ -1712,7 +1865,7 @@ mod tests {
             .map(|_| {
                 SpendInfo::dummy(&mut rng)
                     .prepare(&mut rng)
-                    .build::<MockSpendProver, _>(None, &mut rng)
+                    .build::<MockSpendProver, _>(None, Anchor::empty_tree(), &mut rng)
                     .unwrap()
             })
             .collect::<Vec<SpendDescription<InProgress<Unproven, Unsigned>>>>();
@@ -1976,11 +2129,15 @@ mod deferred_anchor_tests {
     use zip32::DiversifierIndex;
 
     use crate::{
-        note_encryption::Zip212Enforcement, value::NoteValue, zip32::ExtendedSpendingKey, Anchor,
-        MerklePath, Node, Note, Rseed, NOTE_COMMITMENT_TREE_DEPTH,
+        keys::FullViewingKey, note_encryption::Zip212Enforcement, value::NoteValue,
+        zip32::ExtendedSpendingKey, Anchor, MerklePath, Node, Note, Rseed,
+        NOTE_COMMITMENT_TREE_DEPTH,
     };
 
-    use super::{Builder, BundleType, Error};
+    use super::{
+        test_setup::{anchor_of, arbitrary_witness, deferred_builder, full_viewing_key},
+        Builder, BundleType, Error,
+    };
 
     /// The position of the spent note in every test, away from zero so that a nullifier
     /// computed at the wrong position cannot coincide with the right one.
@@ -1991,6 +2148,10 @@ mod deferred_anchor_tests {
 
     fn spending_key() -> ExtendedSpendingKey {
         ExtendedSpendingKey::master(&[7; 32]).expect("a 32-byte seed is valid")
+    }
+
+    fn viewing_key() -> FullViewingKey {
+        full_viewing_key(&spending_key())
     }
 
     fn spent_note() -> Note {
@@ -2005,21 +2166,15 @@ mod deferred_anchor_tests {
 
     /// A witness for the spent note at [`POSITION`]; its root is arbitrary but consistent.
     fn witness() -> MerklePath {
-        MerklePath::from_parts(
-            vec![Node::empty_leaf(); NOTE_COMMITMENT_TREE_DEPTH.into()],
-            Position::from(POSITION),
-        )
-        .unwrap()
+        arbitrary_witness(POSITION)
     }
 
     /// A deferred builder spending the test note without a witness, built for a PCZT, with
     /// the index of the real spend in the shuffled bundle.
     fn deferred_bundle() -> (crate::pczt::Bundle, usize) {
-        let dfvk = spending_key().to_diversifiable_full_viewing_key();
-        let mut builder =
-            Builder::new_with_anchor_deferred(Zip212Enforcement::On, BundleType::DEFAULT);
+        let mut builder = deferred_builder(BundleType::DEFAULT);
         builder
-            .add_spend_unwitnessed(dfvk.fvk().clone(), spent_note(), Position::from(POSITION))
+            .add_spend_unwitnessed(viewing_key(), spent_note(), Position::from(POSITION))
             .unwrap();
         let (bundle, meta) = builder.build_for_pczt(StdRng::seed_from_u64(1)).unwrap();
         (bundle, meta.spend_index(0).unwrap())
@@ -2027,44 +2182,31 @@ mod deferred_anchor_tests {
 
     #[test]
     fn a_deferred_builder_refuses_witnessed_spends() {
-        let dfvk = spending_key().to_diversifiable_full_viewing_key();
-        let mut builder =
-            Builder::new_with_anchor_deferred(Zip212Enforcement::On, BundleType::DEFAULT);
+        let mut builder = deferred_builder(BundleType::DEFAULT);
         assert_eq!(
-            builder.add_spend(dfvk.fvk().clone(), spent_note(), witness()),
+            builder.add_spend(viewing_key(), spent_note(), witness()),
             Err(Error::AnchorDeferred)
         );
     }
 
     #[test]
     fn an_anchored_builder_refuses_unwitnessed_spends() {
-        let dfvk = spending_key().to_diversifiable_full_viewing_key();
         let mut builder = Builder::new(
             Zip212Enforcement::On,
             BundleType::DEFAULT,
             Anchor::empty_tree(),
         );
         assert_eq!(
-            builder.add_spend_unwitnessed(
-                dfvk.fvk().clone(),
-                spent_note(),
-                Position::from(POSITION)
-            ),
+            builder.add_spend_unwitnessed(viewing_key(), spent_note(), Position::from(POSITION)),
             Err(Error::WitnessRequired)
         );
     }
 
     #[test]
     fn a_coinbase_bundle_refuses_unwitnessed_spends() {
-        let dfvk = spending_key().to_diversifiable_full_viewing_key();
-        let mut builder =
-            Builder::new_with_anchor_deferred(Zip212Enforcement::On, BundleType::Coinbase);
+        let mut builder = deferred_builder(BundleType::Coinbase);
         assert_eq!(
-            builder.add_spend_unwitnessed(
-                dfvk.fvk().clone(),
-                spent_note(),
-                Position::from(POSITION)
-            ),
+            builder.add_spend_unwitnessed(viewing_key(), spent_note(), Position::from(POSITION)),
             Err(Error::BundleTypeNotSatisfiable)
         );
     }
@@ -2072,19 +2214,13 @@ mod deferred_anchor_tests {
     /// A position beyond the note commitment tree is refused, as no witness could reach it.
     #[test]
     fn a_position_beyond_the_tree_is_refused() {
-        let dfvk = spending_key().to_diversifiable_full_viewing_key();
-        let mut builder =
-            Builder::new_with_anchor_deferred(Zip212Enforcement::On, BundleType::DEFAULT);
+        let mut builder = deferred_builder(BundleType::DEFAULT);
         let last = (1u64 << NOTE_COMMITMENT_TREE_DEPTH) - 1;
         builder
-            .add_spend_unwitnessed(dfvk.fvk().clone(), spent_note(), Position::from(last))
+            .add_spend_unwitnessed(viewing_key(), spent_note(), Position::from(last))
             .unwrap();
         assert_eq!(
-            builder.add_spend_unwitnessed(
-                dfvk.fvk().clone(),
-                spent_note(),
-                Position::from(last + 1)
-            ),
+            builder.add_spend_unwitnessed(viewing_key(), spent_note(), Position::from(last + 1)),
             Err(Error::PositionOutOfRange)
         );
     }
@@ -2093,21 +2229,19 @@ mod deferred_anchor_tests {
     /// spend's witness against the anchor or the builder's deferral.
     #[test]
     fn a_coinbase_bundle_refuses_spends_before_checking_their_anchor() {
-        let dfvk = spending_key().to_diversifiable_full_viewing_key();
         let mut anchored = Builder::new(
             Zip212Enforcement::On,
             BundleType::Coinbase,
             Anchor::empty_tree(),
         );
         assert_eq!(
-            anchored.add_spend(dfvk.fvk().clone(), spent_note(), witness()),
+            anchored.add_spend(viewing_key(), spent_note(), witness()),
             Err(Error::BundleTypeNotSatisfiable)
         );
 
-        let mut deferred =
-            Builder::new_with_anchor_deferred(Zip212Enforcement::On, BundleType::Coinbase);
+        let mut deferred = deferred_builder(BundleType::Coinbase);
         assert_eq!(
-            deferred.add_spend(dfvk.fvk().clone(), spent_note(), witness()),
+            deferred.add_spend(viewing_key(), spent_note(), witness()),
             Err(Error::BundleTypeNotSatisfiable)
         );
     }
@@ -2123,10 +2257,9 @@ mod deferred_anchor_tests {
         let spend = &bundle.spends()[index];
         assert!(spend.witness().is_none());
         assert_eq!(spend.value(), &Some(NoteValue::from_raw(VALUE)));
-        let dfvk = spending_key().to_diversifiable_full_viewing_key();
         assert_eq!(
             spend.nullifier(),
-            &spent_note().nf(dfvk.fvk().vk.nk(), POSITION)
+            &spent_note().nf(viewing_key().vk.nk(), POSITION)
         );
     }
 
@@ -2134,12 +2267,9 @@ mod deferred_anchor_tests {
     /// anchored bundle: only spends added without one lack it.
     #[test]
     fn a_deferred_bundle_keeps_its_padding_spend_witness() {
-        let builder = Builder::new_with_anchor_deferred(
-            Zip212Enforcement::On,
-            BundleType::Transactional {
-                bundle_required: true,
-            },
-        );
+        let builder = deferred_builder(BundleType::Transactional {
+            bundle_required: true,
+        });
         let (bundle, _) = builder.build_for_pczt(StdRng::seed_from_u64(1)).unwrap();
         assert!(bundle.anchor_deferred());
         assert_eq!(bundle.spends().len(), 1);
@@ -2167,7 +2297,7 @@ mod deferred_anchor_tests {
     #[test]
     fn parsing_a_present_anchor_fixes_it() {
         let (bundle, _) = deferred_bundle();
-        let anchor = Anchor::from(witness().root(Node::from_cmu(&spent_note().cmu())));
+        let anchor = anchor_of(&spent_note(), &witness());
         let parsed = crate::pczt::Bundle::parse(
             bundle.spends,
             bundle.outputs,
@@ -2184,12 +2314,11 @@ mod deferred_anchor_tests {
     /// position: deferring the witness does not change what the spend commits to.
     #[test]
     fn deferral_does_not_change_the_nullifier() {
-        let dfvk = spending_key().to_diversifiable_full_viewing_key();
         let path = witness();
-        let anchor = Anchor::from(path.root(Node::from_cmu(&spent_note().cmu())));
+        let anchor = anchor_of(&spent_note(), &path);
         let mut builder = Builder::new(Zip212Enforcement::On, BundleType::DEFAULT, anchor);
         builder
-            .add_spend(dfvk.fvk().clone(), spent_note(), path)
+            .add_spend(viewing_key(), spent_note(), path)
             .unwrap();
         let (anchored, meta) = builder.build_for_pczt(StdRng::seed_from_u64(1)).unwrap();
         let anchored_nullifier = anchored.spends()[meta.spend_index(0).unwrap()].nullifier();
@@ -2221,7 +2350,7 @@ mod deferred_anchor_tests {
             .iter()
             .all(|spend| spend.anchor().is_none()));
 
-        let anchor = Anchor::from(witness().root(Node::from_cmu(&spent_note().cmu())));
+        let anchor = anchor_of(&spent_note(), &witness());
         bundle
             .update_with(|mut updater| updater.set_anchor(anchor))
             .unwrap();
@@ -2249,7 +2378,7 @@ mod deferred_anchor_tests {
     fn the_updater_installs_the_anchor_and_witness() {
         let (mut bundle, index) = deferred_bundle();
         let path = witness();
-        let anchor = Anchor::from(path.root(Node::from_cmu(&spent_note().cmu())));
+        let anchor = anchor_of(&spent_note(), &path);
         bundle
             .update_with(|mut updater| {
                 updater.set_anchor(anchor)?;
@@ -2268,8 +2397,7 @@ mod deferred_anchor_tests {
         let (bundle, index) = deferred_bundle();
         let spend = &bundle.spends()[index];
         assert_eq!(spend.position(), Some(Position::from(POSITION)));
-        let dfvk = spending_key().to_diversifiable_full_viewing_key();
-        spend.verify_nullifier(Some(dfvk.fvk())).unwrap();
+        spend.verify_nullifier(Some(&viewing_key())).unwrap();
     }
 
     /// The Updater refuses a witness for a position other than the one the nullifier
@@ -2338,7 +2466,7 @@ mod deferred_anchor_tests {
         use crate::pczt::UpdaterError;
 
         let (mut bundle, _) = deferred_bundle();
-        let anchor = Anchor::from(witness().root(Node::from_cmu(&spent_note().cmu())));
+        let anchor = anchor_of(&spent_note(), &witness());
         bundle
             .update_with(|mut updater| updater.set_anchor(anchor))
             .unwrap();
@@ -2348,10 +2476,9 @@ mod deferred_anchor_tests {
         ));
         assert_eq!(bundle.anchor(), &anchor);
 
-        let dfvk = spending_key().to_diversifiable_full_viewing_key();
         let mut builder = Builder::new(Zip212Enforcement::On, BundleType::DEFAULT, anchor);
         builder
-            .add_spend(dfvk.fvk().clone(), spent_note(), witness())
+            .add_spend(viewing_key(), spent_note(), witness())
             .unwrap();
         let (mut anchored, _) = builder.build_for_pczt(StdRng::seed_from_u64(1)).unwrap();
         assert!(matches!(
@@ -2419,7 +2546,7 @@ mod deferred_anchor_tests {
     #[cfg(feature = "circuit")]
     #[test]
     fn the_prover_accepts_a_witness_matching_the_anchor() {
-        let anchor = Anchor::from(witness().root(Node::from_cmu(&spent_note().cmu())));
+        let anchor = anchor_of(&spent_note(), &witness());
         prove_with_anchor(anchor).unwrap();
     }
 
@@ -2440,16 +2567,319 @@ mod deferred_anchor_tests {
     fn an_in_memory_build_refuses_a_deferred_anchor() {
         use crate::prover::mock::{MockOutputProver, MockSpendProver};
 
-        let dfvk = spending_key().to_diversifiable_full_viewing_key();
-        let mut builder =
-            Builder::new_with_anchor_deferred(Zip212Enforcement::On, BundleType::DEFAULT);
+        let mut builder = deferred_builder(BundleType::DEFAULT);
         builder
-            .add_spend_unwitnessed(dfvk.fvk().clone(), spent_note(), Position::from(POSITION))
+            .add_spend_unwitnessed(viewing_key(), spent_note(), Position::from(POSITION))
             .unwrap();
         let result = builder.build::<MockSpendProver, MockOutputProver, _, i64>(
             &[spending_key()],
             StdRng::seed_from_u64(4),
         );
         assert!(matches!(result, Err(Error::AnchorDeferred)));
+    }
+}
+
+#[cfg(test)]
+mod padding_tests {
+    use alloc::vec::Vec;
+
+    use incrementalmerkletree::Position;
+    use proptest::{collection::vec, prelude::*};
+    use rand::{rngs::StdRng, SeedableRng};
+
+    use crate::{
+        note::testing::arb_positive_note, zip32::testing::arb_extended_spending_key, Note,
+    };
+
+    use super::{
+        test_setup::{deferred_builder, full_viewing_key},
+        Builder, BundleType, Error, Padding,
+    };
+
+    #[cfg(feature = "circuit")]
+    use {
+        super::{
+            test_setup::{anchor_of, arbitrary_witness},
+            testing::{prove_with_mocks, two_spend_builder},
+            SpendInfo,
+        },
+        crate::{
+            bundle::{Authorized, Bundle},
+            circuit::{Output, OutputParameters, Spend, SpendParameters},
+            note_encryption::Zip212Enforcement,
+            testing::{arb_anchor, arb_node},
+            value::NoteValue,
+            zip32::ExtendedSpendingKey,
+            Anchor, BatchValidator, MerklePath, Rseed, NOTE_COMMITMENT_TREE_DEPTH,
+        },
+        bls12_381::Bls12,
+        groth16::generate_random_parameters,
+    };
+
+    /// More than the most spends or outputs that these tests add or pad to.
+    const COUNT_LIMIT: usize = 6;
+
+    /// The most that a note in these tests is worth: the money supply, so that no value balance
+    /// overflows.
+    const MAX_VALUE: u64 = 21_000_000 * 100_000_000;
+
+    fn arb_padding() -> impl Strategy<Value = Padding> {
+        (0..COUNT_LIMIT, 0..COUNT_LIMIT)
+            .prop_map(|(min_spends, min_outputs)| Padding::new(min_spends, min_outputs))
+    }
+
+    fn arb_notes() -> impl Strategy<Value = Vec<Note>> {
+        vec(arb_positive_note(MAX_VALUE), 0..COUNT_LIMIT)
+    }
+
+    /// Adds an output like each of `notes`.
+    fn add_outputs(builder: &mut Builder, notes: &[Note]) {
+        for note in notes {
+            builder
+                .add_output(None, note.recipient(), note.value(), [0; 512])
+                .unwrap();
+        }
+    }
+
+    /// Parameters for both circuits. They do not come from the trusted setup, so their proofs are
+    /// only valid in these tests.
+    #[cfg(feature = "circuit")]
+    fn test_parameters(rng: &mut StdRng) -> (SpendParameters, OutputParameters) {
+        let spend = Spend {
+            value_commitment_opening: None,
+            proof_generation_key: None,
+            payment_address: None,
+            commitment_randomness: None,
+            ar: None,
+            auth_path: vec![None; NOTE_COMMITMENT_TREE_DEPTH.into()],
+            anchor: None,
+        };
+        let output = Output {
+            value_commitment_opening: None,
+            payment_address: None,
+            commitment_randomness: None,
+            esk: None,
+        };
+        let spend_params = generate_random_parameters::<Bls12, _, _>(spend, rng).unwrap();
+        let output_params = generate_random_parameters::<Bls12, _, _>(output, rng).unwrap();
+        (
+            SpendParameters(spend_params),
+            OutputParameters(output_params),
+        )
+    }
+
+    /// The proofs and signatures of a genuine spend and of the dummies next to it verify against
+    /// the one anchor that a transaction encodes.
+    #[cfg(feature = "circuit")]
+    #[test]
+    fn a_padded_bundle_verifies_against_its_anchor() {
+        const SPENDS: usize = 2;
+        const OUTPUTS: usize = 2;
+        const SIGHASH: [u8; 32] = [1; 32];
+
+        let mut rng = StdRng::seed_from_u64(0);
+        let (spend_params, output_params) = test_parameters(&mut rng);
+        let extsk = ExtendedSpendingKey::master(&[7; 32]).unwrap();
+        let ask = extsk.expsk().ask().clone();
+        let (_, recipient) = extsk.default_address();
+        let value = NoteValue::from_raw(5_000);
+        let note = Note::from_parts(recipient, value, Rseed::AfterZip212([3; 32]));
+        let witness = arbitrary_witness(42);
+        let anchor = anchor_of(&note, &witness);
+        let mut builder = Builder::new(Zip212Enforcement::On, BundleType::DEFAULT, anchor)
+            .with_padding(Padding::new(SPENDS, OUTPUTS))
+            .unwrap();
+        builder
+            .add_spend(full_viewing_key(&extsk), note, witness)
+            .unwrap();
+
+        let (unproven, _) = builder
+            .build::<SpendParameters, OutputParameters, _, i64>(&[extsk], &mut rng)
+            .unwrap()
+            .unwrap();
+        let bundle = unproven
+            .create_proofs(&spend_params, &output_params, &mut rng, ())
+            .apply_signatures(&mut rng, SIGHASH, &[ask])
+            .unwrap();
+        // A transaction from v5 on encodes one anchor, and not the anchor of each spend, so this
+        // is the bundle that a node verifies.
+        let received: Bundle<Authorized, _> = bundle.map_authorization_with_anchor(
+            (),
+            |_, _| anchor.inner(),
+            |_, proof| proof,
+            |_, proof| proof,
+            |_, signature| signature,
+            |_, authorization| authorization,
+        );
+
+        assert_eq!(received.shielded_spends().len(), SPENDS);
+        assert_eq!(received.shielded_outputs().len(), OUTPUTS);
+        let mut validator = BatchValidator::new();
+        assert!(validator.check_bundle(received, SIGHASH));
+        assert!(validator.validate(
+            &spend_params.verifying_key(),
+            &output_params.verifying_key(),
+            &mut rng,
+        ));
+    }
+
+    proptest! {
+        /// Padding only adds dummies: a bundle has at least the padded counts and at least the
+        /// counts it has without padding, no more than either requires, and none if it is empty.
+        #[test]
+        fn a_bundle_is_padded_to_the_minimum_counts(
+            extsk in arb_extended_spending_key(),
+            exp_spent in arb_notes(),
+            exp_paid in arb_notes(),
+            padding in arb_padding(),
+            rng_seed in any::<[u8; 32]>(),
+        ) {
+            let fvk = full_viewing_key(&extsk);
+            let mut builder = deferred_builder(BundleType::DEFAULT);
+            for (position, note) in (0u64..).zip(&exp_spent) {
+                builder
+                    .add_spend_unwitnessed(fvk.clone(), note.clone(), Position::from(position))
+                    .unwrap();
+            }
+            add_outputs(&mut builder, &exp_paid);
+            let (unpadded_spends, unpadded_outputs) = builder.bundle_counts().unwrap();
+            let exp_counts = if exp_spent.is_empty() && exp_paid.is_empty() {
+                (0, 0)
+            } else {
+                (
+                    unpadded_spends.max(padding.min_spends()),
+                    unpadded_outputs.max(padding.min_outputs()),
+                )
+            };
+
+            let builder = builder.with_padding(padding).unwrap();
+            let counts = builder.bundle_counts().unwrap();
+            let (bundle, meta) = builder
+                .build_for_pczt(StdRng::from_seed(rng_seed))
+                .unwrap();
+
+            prop_assert_eq!(counts, exp_counts);
+            prop_assert_eq!((bundle.spends().len(), bundle.outputs().len()), exp_counts);
+            // Only a dummy spend of a deferred bundle has a witness.
+            let genuine = bundle.spends().iter().filter(|spend| spend.witness().is_none());
+            prop_assert_eq!(genuine.count(), exp_spent.len());
+            for (i, exp_note) in exp_spent.iter().enumerate() {
+                let spend = &bundle.spends()[meta.spend_index(i).unwrap()];
+                prop_assert_eq!(*spend.value(), Some(exp_note.value()));
+            }
+            for (i, exp_note) in exp_paid.iter().enumerate() {
+                let output = &bundle.outputs()[meta.output_index(i).unwrap()];
+                prop_assert_eq!(*output.value(), Some(exp_note.value()));
+            }
+        }
+
+        /// A bundle that is proved as it is built has the same padding, and only its genuine
+        /// spends need a key to sign them.
+        #[cfg(feature = "circuit")]
+        #[test]
+        fn a_padded_bundle_can_be_proved_and_signed(
+            extsk in arb_extended_spending_key(),
+            paid in arb_notes(),
+            padding in arb_padding(),
+            rng_seed in any::<[u8; 32]>(),
+            sighash in any::<[u8; 32]>(),
+        ) {
+            let mut rng = StdRng::from_seed(rng_seed);
+            let ask = extsk.expsk().ask().clone();
+            let extsks = [extsk.clone(), extsk];
+            let mut builder = two_spend_builder(&extsks).with_padding(padding).unwrap();
+            add_outputs(&mut builder, &paid);
+            let exp_counts = builder.bundle_counts().unwrap();
+
+            let bundle = prove_with_mocks::<i64>(builder, &extsks, &mut rng)
+                .apply_signatures(&mut rng, sighash, &[ask])
+                .unwrap();
+
+            let counts = (
+                bundle.shielded_spends().len(),
+                bundle.shielded_outputs().len(),
+            );
+            prop_assert_eq!(counts, exp_counts);
+            for spend in bundle.shielded_spends() {
+                prop_assert!(spend.rk().verify(&sighash, spend.spend_auth_sig()).is_ok());
+            }
+        }
+
+        /// Building a spend checks its witness against the anchor of the bundle, except for a
+        /// zero-valued note, whose anchor the Spend circuit does not constrain.
+        #[cfg(feature = "circuit")]
+        #[test]
+        fn building_a_spend_checks_its_witness_against_the_anchor(
+            extsk in arb_extended_spending_key(),
+            note in arb_positive_note(MAX_VALUE),
+            siblings in vec(arb_node(), usize::from(NOTE_COMMITMENT_TREE_DEPTH)),
+            position in any::<u32>().prop_map(|p| Position::from(u64::from(p))),
+            other_anchor in arb_anchor(),
+            rng_seed in any::<[u8; 32]>(),
+        ) {
+            let witness = MerklePath::from_parts(siblings, position).unwrap();
+            let anchor = anchor_of(&note, &witness);
+            prop_assume!(other_anchor != anchor);
+            let zero_note = Note::from_parts(note.recipient(), NoteValue::ZERO, *note.rseed());
+            let build = |note: Note, anchor: Anchor| {
+                let mut rng = StdRng::from_seed(rng_seed);
+                let proof_generation_key = extsk.expsk().proof_generation_key();
+                SpendInfo::new(full_viewing_key(&extsk), note, witness.clone())
+                    .prepare(&mut rng)
+                    .build::<SpendParameters, _>(Some(proof_generation_key), anchor, &mut rng)
+                    .map(|spend| Anchor::from(*spend.anchor()))
+            };
+
+            prop_assert_eq!(build(note.clone(), anchor).unwrap(), anchor);
+            prop_assert_eq!(build(note, other_anchor).unwrap_err(), Error::AnchorMismatch);
+            prop_assert_eq!(build(zero_note, other_anchor).unwrap(), other_anchor);
+        }
+
+        /// A transaction from v5 on encodes one anchor for all of its spends, so a dummy spend
+        /// must have the anchor of the bundle, whether or not there is a genuine one.
+        #[cfg(feature = "circuit")]
+        #[test]
+        fn every_spend_has_the_anchor_of_the_bundle(
+            extsk in arb_extended_spending_key(),
+            spent in proptest::option::of(arb_positive_note(MAX_VALUE)),
+            siblings in vec(arb_node(), usize::from(NOTE_COMMITMENT_TREE_DEPTH)),
+            padding in arb_padding(),
+            rng_seed in any::<[u8; 32]>(),
+        ) {
+            let path = MerklePath::from_parts(siblings, Position::from(0)).unwrap();
+            let anchor = spent
+                .as_ref()
+                .map_or_else(Anchor::empty_tree, |note| anchor_of(note, &path));
+            let bundle_type = BundleType::Transactional { bundle_required: true };
+            let mut builder = Builder::new(Zip212Enforcement::On, bundle_type, anchor)
+                .with_padding(padding)
+                .unwrap();
+            if let Some(note) = spent {
+                builder.add_spend(full_viewing_key(&extsk), note, path).unwrap();
+            }
+
+            let (bundle, _) = builder
+                .build::<SpendParameters, OutputParameters, _, i64>(
+                    &[extsk],
+                    StdRng::from_seed(rng_seed),
+                )
+                .unwrap()
+                .unwrap();
+
+            prop_assert!(!bundle.shielded_spends().is_empty());
+            for spend in bundle.shielded_spends() {
+                prop_assert_eq!(*spend.anchor(), anchor.inner());
+                prop_assert_eq!(spend.zkproof().anchor, Some(anchor.inner()));
+            }
+        }
+
+        #[test]
+        fn a_coinbase_bundle_refuses_padding(padding in arb_padding()) {
+            let builder = deferred_builder(BundleType::Coinbase);
+
+            let result = builder.with_padding(padding);
+
+            prop_assert_eq!(result.err(), Some(Error::BundleTypeNotSatisfiable));
+        }
     }
 }

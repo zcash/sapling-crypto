@@ -304,12 +304,19 @@ pub(super) mod testing {
         Rng,
     };
 
-    use super::Node;
+    use super::{Anchor, Node};
     use crate::note::testing::arb_cmu;
 
     prop_compose! {
         pub fn arb_node()(cmu in arb_cmu()) -> Node {
             Node::from_cmu(&cmu)
+        }
+    }
+
+    prop_compose! {
+        /// An anchor that is not the root of any known tree.
+        pub fn arb_anchor()(root in arb_node()) -> Anchor {
+            Anchor::from(root)
         }
     }
 

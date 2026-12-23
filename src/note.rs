@@ -187,6 +187,15 @@ pub(super) mod testing {
         ExtractedNoteCommitment, Note, Rseed,
     };
 
+    #[cfg(any(test, feature = "circuit"))]
+    use super::super::value::testing::arb_positive_note_value;
+
+    /// Generates a note with an arbitrary positive value less than `max`.
+    #[cfg(any(test, feature = "circuit"))]
+    pub(crate) fn arb_positive_note(max: u64) -> impl Strategy<Value = Note> {
+        arb_positive_note_value(max).prop_flat_map(arb_note)
+    }
+
     prop_compose! {
         pub fn arb_note(value: NoteValue)(
             recipient in arb_payment_address(),
