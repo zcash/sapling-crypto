@@ -260,6 +260,13 @@ impl fmt::Display for Error {
 #[cfg(feature = "std")]
 impl std::error::Error for Error {}
 
+/// Whether `witness` roots `note` to `anchor`. This always holds for a zero-valued note, such as
+/// that of a dummy spend, because the Spend circuit does not constrain its anchor.
+fn is_valid_witness(note: &Note, witness: &MerklePath, anchor: &Anchor) -> bool {
+    note.value() == NoteValue::ZERO
+        || &Anchor::from(witness.root(Node::from_cmu(&note.cmu()))) == anchor
+}
+
 /// A struct containing the information necessary to add a spend to a bundle.
 #[derive(Debug, Clone)]
 pub struct SpendInfo {
@@ -325,17 +332,13 @@ impl SpendInfo {
         }
     }
 
-    /// Whether this spend's witness roots to `anchor`. A zero-valued note, whose anchor the
-    /// Spend circuit does not constrain, always matches, as does a spend whose witness is
-    /// deferred: its consistency with the anchor is checked once both are installed.
+    /// Whether this spend's witness is valid for `anchor`, as [`is_valid_witness`] defines it. A
+    /// spend whose witness is deferred always matches: its consistency with the anchor is checked
+    /// once both are installed.
     fn has_matching_anchor(&self, anchor: &Anchor) -> bool {
         match &self.witness {
-            _ if self.note.value() == NoteValue::ZERO => true,
             None => true,
-            Some(witness) => {
-                let node = Node::from_cmu(&self.note.cmu());
-                &Anchor::from(witness.root(node)) == anchor
-            }
+            Some(witness) => is_valid_witness(&self.note, witness, anchor),
         }
     }
 
@@ -385,9 +388,11 @@ impl PreparedSpendInfo {
         (cv, nullifier, rk, alpha)
     }
 
-    /// Builds the spend against `anchor`, the anchor of its bundle. The witness of a dummy
-    /// spend is random, so it does not root to `anchor`; the Spend circuit does not check the
-    /// root for a zero-valued note.
+    /// Builds the spend against `anchor`, the anchor of its bundle.
+    ///
+    /// Returns [`Error::AnchorMismatch`] if the witness is not valid for `anchor`, as
+    /// [`is_valid_witness`] defines it. The witness of a dummy spend is random, but its note is
+    /// zero-valued, so it is valid for any anchor.
     #[cfg(feature = "circuit")]
     fn build<Pr: SpendProver, R: Rng>(
         self,
@@ -406,6 +411,9 @@ impl PreparedSpendInfo {
         }
 
         let merkle_path = self.witness.clone().ok_or(Error::AnchorDeferred)?;
+        if !is_valid_witness(&self.note, &merkle_path, &anchor) {
+            return Err(Error::AnchorMismatch);
+        }
         let (cv, nullifier, rk, alpha) = self.build_inner(rng);
 
         let anchor = anchor.inner();
@@ -2593,6 +2601,7 @@ mod padding_tests {
         super::{
             test_setup::{anchor_of, arbitrary_witness},
             testing::{prove_with_mocks, two_spend_builder},
+            SpendInfo,
         },
         crate::{
             bundle::{Authorized, Bundle},
@@ -2630,6 +2639,35 @@ mod padding_tests {
                 .add_output(None, note.recipient(), note.value(), [0; 512])
                 .unwrap();
         }
+    }
+
+    /// Building a spend checks its witness against the anchor of the bundle, except for a
+    /// zero-valued note, whose anchor the Spend circuit does not constrain.
+    #[cfg(feature = "circuit")]
+    #[test]
+    fn building_a_spend_checks_its_witness_against_the_anchor() {
+        let build = |value: u64, anchor: Option<Anchor>| {
+            let mut rng = StdRng::seed_from_u64(0);
+            let extsk = ExtendedSpendingKey::master(&[7; 32]).unwrap();
+            let (_, recipient) = extsk.default_address();
+            let value = NoteValue::from_raw(value);
+            let note = Note::from_parts(recipient, value, Rseed::AfterZip212([3; 32]));
+            let witness = arbitrary_witness(42);
+            let anchor = anchor.unwrap_or_else(|| anchor_of(&note, &witness));
+            let proof_generation_key = extsk.expsk().proof_generation_key();
+            SpendInfo::new(full_viewing_key(&extsk), note, witness)
+                .prepare(&mut rng)
+                .build::<SpendParameters, _>(Some(proof_generation_key), anchor, &mut rng)
+                .map(|spend| Anchor::from(*spend.anchor()))
+        };
+        let other_anchor = Anchor::empty_tree();
+
+        assert!(build(5_000, None).is_ok());
+        assert_eq!(
+            build(5_000, Some(other_anchor)).unwrap_err(),
+            Error::AnchorMismatch
+        );
+        assert_eq!(build(0, Some(other_anchor)).unwrap(), other_anchor);
     }
 
     /// Parameters for both circuits. They do not come from the trusted setup, so their proofs are
