@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-23
+
 ### Added
 - `sapling_crypto::builder::Padding`
 - `sapling_crypto::builder::Builder::{with_padding, bundle_counts}`
