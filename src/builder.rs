@@ -1543,17 +1543,17 @@ pub(crate) mod testing {
 
     use crate::{
         bundle::{Authorized, Bundle},
+        note::testing::arb_positive_note,
         note_encryption::Zip212Enforcement,
-        testing::{arb_node, arb_note},
-        value::testing::arb_positive_note_value,
-        zip32::testing::arb_extended_spending_key,
+        testing::arb_node,
+        zip32::{testing::arb_extended_spending_key, ExtendedSpendingKey},
         Anchor, Node,
     };
     use incrementalmerkletree::{
         frontier::testing::arb_commitment_tree, witness::IncrementalWitness,
     };
 
-    use super::{Builder, BundleType};
+    use super::{Builder, BundleType, InProgress, Proven, Unsigned};
 
     #[cfg(feature = "circuit")]
     use crate::prover::mock::{MockOutputProver, MockSpendProver};
@@ -1561,12 +1561,25 @@ pub(crate) mod testing {
     #[cfg(test)]
     use {
         crate::{
-            keys::SpendAuthorizingKey, value::NoteValue, zip32::ExtendedSpendingKey, MerklePath,
-            Note, Rseed, NOTE_COMMITMENT_TREE_DEPTH,
+            keys::SpendAuthorizingKey, value::NoteValue, MerklePath, Note, Rseed,
+            NOTE_COMMITMENT_TREE_DEPTH,
         },
         incrementalmerkletree::{Hashable, Position},
         zip32::DiversifierIndex,
     };
+
+    /// Builds a non-empty bundle, and proves it with the mock provers.
+    pub(crate) fn prove_with_mocks<V: TryFrom<i64>>(
+        builder: Builder,
+        extsks: &[ExtendedSpendingKey],
+        rng: &mut StdRng,
+    ) -> Bundle<InProgress<Proven, Unsigned>, V> {
+        let (bundle, _) = builder
+            .build::<MockSpendProver, MockOutputProver, _, _>(extsks, &mut *rng)
+            .unwrap()
+            .unwrap();
+        bundle.create_proofs(&MockSpendProver, &MockOutputProver, rng, ())
+    }
 
     #[allow(dead_code)]
     #[cfg(feature = "circuit")]
@@ -1578,10 +1591,7 @@ pub(crate) mod testing {
             .prop_flat_map(move |n_notes| {
                 (
                     arb_extended_spending_key(),
-                    vec(
-                        arb_positive_note_value(max_money / 10000).prop_flat_map(arb_note),
-                        n_notes,
-                    ),
+                    vec(arb_positive_note(max_money / 10000), n_notes),
                     vec(
                         arb_commitment_tree::<_, _, 32>(n_notes, arb_node()).prop_map(|t| {
                             IncrementalWitness::from_tree(t)
@@ -1615,18 +1625,7 @@ pub(crate) mod testing {
                         builder.add_spend(dfvk.fvk().clone(), note, path).unwrap();
                     }
 
-                    let (bundle, _) = builder
-                        .build::<MockSpendProver, MockOutputProver, _, _>(
-                            core::slice::from_ref(&extsk),
-                            &mut rng,
-                        )
-                        .unwrap()
-                        .unwrap();
-
-                    let bundle =
-                        bundle.create_proofs(&MockSpendProver, &MockOutputProver, &mut rng, ());
-
-                    bundle
+                    prove_with_mocks(builder, core::slice::from_ref(&extsk), &mut rng)
                         .apply_signatures(
                             &mut rng,
                             fake_sighash_bytes,
@@ -1641,7 +1640,7 @@ pub(crate) mod testing {
     /// the returned spend authorizing key.
     #[cfg(test)]
     pub(crate) fn proven_two_spend_bundle() -> (
-        Bundle<super::InProgress<super::Proven, super::Unsigned>, i64>,
+        Bundle<InProgress<Proven, Unsigned>, i64>,
         SpendAuthorizingKey,
     ) {
         let extsk = ExtendedSpendingKey::master(&[]).unwrap();
@@ -1655,8 +1654,14 @@ pub(crate) mod testing {
     #[cfg(test)]
     pub(crate) fn proven_two_spend_bundle_with_keys(
         extsks: &[ExtendedSpendingKey; 2],
-    ) -> Bundle<super::InProgress<super::Proven, super::Unsigned>, i64> {
+    ) -> Bundle<InProgress<Proven, Unsigned>, i64> {
         let mut rng = StdRng::seed_from_u64(0);
+        prove_with_mocks(two_spend_builder(extsks), extsks, &mut rng)
+    }
+
+    /// A builder with two spends of zero-valued notes, each controlled by one of `extsks`.
+    #[cfg(test)]
+    pub(crate) fn two_spend_builder(extsks: &[ExtendedSpendingKey; 2]) -> Builder {
         let mut builder = Builder::new(
             Zip212Enforcement::On,
             BundleType::DEFAULT,
@@ -1676,11 +1681,7 @@ pub(crate) mod testing {
             builder.add_spend(dfvk.fvk().clone(), note, path).unwrap();
         }
 
-        let (bundle, _) = builder
-            .build::<MockSpendProver, MockOutputProver, _, _>(extsks, &mut rng)
-            .unwrap()
-            .unwrap();
-        bundle.create_proofs(&MockSpendProver, &MockOutputProver, &mut rng, ())
+        builder
     }
 }
 
