@@ -385,10 +385,14 @@ impl PreparedSpendInfo {
         (cv, nullifier, rk, alpha)
     }
 
+    /// Builds the spend against `anchor`, the anchor of its bundle. The witness of a dummy
+    /// spend is random, so it does not root to `anchor`; the Spend circuit does not check the
+    /// root for a zero-valued note.
     #[cfg(feature = "circuit")]
     fn build<Pr: SpendProver, R: Rng>(
         self,
         proof_generation_key: Option<ProofGenerationKey>,
+        anchor: Anchor,
         rng: R,
     ) -> Result<SpendDescription<InProgress<Unproven, Unsigned>>, Error> {
         let proof_generation_key = match (proof_generation_key, self.dummy_expsk.as_ref()) {
@@ -404,10 +408,7 @@ impl PreparedSpendInfo {
         let merkle_path = self.witness.clone().ok_or(Error::AnchorDeferred)?;
         let (cv, nullifier, rk, alpha) = self.build_inner(rng);
 
-        // Construct the value commitment.
-        let node = Node::from_cmu(&self.note.cmu());
-        let anchor = *merkle_path.root(node).inner();
-
+        let anchor = anchor.inner();
         let ak = self.fvk.vk.ak().clone();
 
         let zkproof = Pr::prepare_circuit(
@@ -739,6 +740,10 @@ impl Builder {
 
     /// Pads the bundle to the minimum numbers of spends and outputs of `padding`.
     ///
+    /// A dummy spend is proved against the anchor of the bundle, as a genuine one is. If
+    /// `padding` requires spends, the anchor must therefore be valid on chain even for a bundle
+    /// with no genuine spend: [`Anchor::empty_tree`] is not.
+    ///
     /// Returns [`Error::BundleTypeNotSatisfiable`] for a coinbase bundle, which is never padded.
     pub fn with_padding(mut self, padding: Padding) -> Result<Self, Error> {
         match self.bundle_type {
@@ -1030,7 +1035,7 @@ fn padded_bundle<SP: SpendProver, OP: OutputProver, R: Rng, V: TryFrom<i64>>(
                             })
                         })
                         .flatten();
-                    a.build::<SP, _>(proof_generation_key, &mut rng)
+                    a.build::<SP, _>(proof_generation_key, anchor, &mut rng)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let shielded_outputs = output_infos
@@ -1807,6 +1812,7 @@ mod tests {
         bundle::{Authorized, Bundle, SpendDescription},
         prover::mock::MockSpendProver,
         zip32::ExtendedSpendingKey,
+        Anchor,
     };
 
     use super::{
@@ -1822,7 +1828,7 @@ mod tests {
             .map(|_| {
                 SpendInfo::dummy(&mut rng)
                     .prepare(&mut rng)
-                    .build::<MockSpendProver, _>(None, &mut rng)
+                    .build::<MockSpendProver, _>(None, Anchor::empty_tree(), &mut rng)
                     .unwrap()
             })
             .collect::<Vec<SpendDescription<InProgress<Unproven, Unsigned>>>>();
@@ -2580,7 +2586,14 @@ mod padding_tests {
     use super::{Builder, BundleType, Error, Padding};
 
     #[cfg(feature = "circuit")]
-    use super::testing::{prove_with_mocks, two_spend_builder};
+    use {
+        super::testing::{prove_with_mocks, two_spend_builder},
+        crate::{
+            circuit::{OutputParameters, SpendParameters},
+            testing::arb_node,
+            Anchor, MerklePath, Node, NOTE_COMMITMENT_TREE_DEPTH,
+        },
+    };
 
     /// More than the most spends or outputs that these tests add or pad to.
     const COUNT_LIMIT: usize = 6;
@@ -2691,6 +2704,48 @@ mod padding_tests {
             prop_assert_eq!(counts, exp_counts);
             for spend in bundle.shielded_spends() {
                 prop_assert!(spend.rk().verify(&sighash, spend.spend_auth_sig()).is_ok());
+            }
+        }
+
+        /// A transaction from v5 on encodes one anchor for all of its spends, so a dummy spend
+        /// must have the anchor of the bundle, whether or not there is a genuine one.
+        #[cfg(feature = "circuit")]
+        #[test]
+        fn every_spend_has_the_anchor_of_the_bundle(
+            extsk in arb_extended_spending_key(),
+            spent in proptest::option::of(arb_positive_note(MAX_VALUE)),
+            siblings in vec(arb_node(), usize::from(NOTE_COMMITMENT_TREE_DEPTH)),
+            padding in arb_padding(),
+            rng_seed in any::<[u8; 32]>(),
+        ) {
+            let path = MerklePath::from_parts(siblings, Position::from(0)).unwrap();
+            let leaf = spent
+                .as_ref()
+                .map_or(Node::from_scalar(jubjub::Base::zero()), |note| {
+                    Node::from_cmu(&note.cmu())
+                });
+            let anchor = Anchor::from(path.root(leaf));
+            let bundle_type = BundleType::Transactional { bundle_required: true };
+            let mut builder = Builder::new(Zip212Enforcement::On, bundle_type, anchor)
+                .with_padding(padding)
+                .unwrap();
+            if let Some(note) = spent {
+                let dfvk = extsk.to_diversifiable_full_viewing_key();
+                builder.add_spend(dfvk.fvk().clone(), note, path).unwrap();
+            }
+
+            let (bundle, _) = builder
+                .build::<SpendParameters, OutputParameters, _, i64>(
+                    &[extsk],
+                    StdRng::from_seed(rng_seed),
+                )
+                .unwrap()
+                .unwrap();
+
+            prop_assert!(!bundle.shielded_spends().is_empty());
+            for spend in bundle.shielded_spends() {
+                prop_assert_eq!(*spend.anchor(), anchor.inner());
+                prop_assert_eq!(spend.zkproof().anchor, Some(anchor.inner()));
             }
         }
 

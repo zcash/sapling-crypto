@@ -11,6 +11,11 @@ and this library adheres to Rust's notion of
 - `sapling_crypto::builder::Padding`
 - `sapling_crypto::builder::Builder::{with_padding, bundle_counts}`
 
+### Fixed
+- `sapling_crypto::builder::Builder::build` and `sapling_crypto::builder::bundle`
+  now give a dummy spend the anchor of the bundle, instead of the root of its
+  random Merkle path. A transaction with such a spend was not valid.
+
 ## [0.10.0] - 2026-12-13
 
 The API is unchanged from `0.10.0-pre.0`. The changes since `0.9.0` are listed
