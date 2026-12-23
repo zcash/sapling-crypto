@@ -2591,15 +2591,20 @@ mod padding_tests {
     #[cfg(feature = "circuit")]
     use {
         super::{
-            test_setup::anchor_of,
+            test_setup::{anchor_of, arbitrary_witness},
             testing::{prove_with_mocks, two_spend_builder},
         },
         crate::{
-            circuit::{OutputParameters, SpendParameters},
+            bundle::{Authorized, Bundle},
+            circuit::{Output, OutputParameters, Spend, SpendParameters},
             note_encryption::Zip212Enforcement,
             testing::arb_node,
-            Anchor, MerklePath, NOTE_COMMITMENT_TREE_DEPTH,
+            value::NoteValue,
+            zip32::ExtendedSpendingKey,
+            Anchor, BatchValidator, MerklePath, Rseed, NOTE_COMMITMENT_TREE_DEPTH,
         },
+        bls12_381::Bls12,
+        groth16::generate_random_parameters,
     };
 
     /// More than the most spends or outputs that these tests add or pad to.
@@ -2625,6 +2630,88 @@ mod padding_tests {
                 .add_output(None, note.recipient(), note.value(), [0; 512])
                 .unwrap();
         }
+    }
+
+    /// Parameters for both circuits. They do not come from the trusted setup, so their proofs are
+    /// only valid in these tests.
+    #[cfg(feature = "circuit")]
+    fn test_parameters(rng: &mut StdRng) -> (SpendParameters, OutputParameters) {
+        let spend = Spend {
+            value_commitment_opening: None,
+            proof_generation_key: None,
+            payment_address: None,
+            commitment_randomness: None,
+            ar: None,
+            auth_path: vec![None; NOTE_COMMITMENT_TREE_DEPTH.into()],
+            anchor: None,
+        };
+        let output = Output {
+            value_commitment_opening: None,
+            payment_address: None,
+            commitment_randomness: None,
+            esk: None,
+        };
+        let spend_params = generate_random_parameters::<Bls12, _, _>(spend, rng).unwrap();
+        let output_params = generate_random_parameters::<Bls12, _, _>(output, rng).unwrap();
+        (
+            SpendParameters(spend_params),
+            OutputParameters(output_params),
+        )
+    }
+
+    /// The proofs and signatures of a genuine spend and of the dummies next to it verify against
+    /// the one anchor that a transaction encodes.
+    #[cfg(feature = "circuit")]
+    #[test]
+    fn a_padded_bundle_verifies_against_its_anchor() {
+        const SPENDS: usize = 2;
+        const OUTPUTS: usize = 2;
+        const SIGHASH: [u8; 32] = [1; 32];
+
+        let mut rng = StdRng::seed_from_u64(0);
+        let (spend_params, output_params) = test_parameters(&mut rng);
+        let extsk = ExtendedSpendingKey::master(&[7; 32]).unwrap();
+        let ask = extsk.expsk().ask().clone();
+        let (_, recipient) = extsk.default_address();
+        let value = NoteValue::from_raw(5_000);
+        let note = Note::from_parts(recipient, value, Rseed::AfterZip212([3; 32]));
+        let witness = arbitrary_witness(42);
+        let anchor = anchor_of(&note, &witness);
+        let mut builder = Builder::new(Zip212Enforcement::On, BundleType::DEFAULT, anchor)
+            .with_padding(Padding::new(SPENDS, OUTPUTS))
+            .unwrap();
+        builder
+            .add_spend(full_viewing_key(&extsk), note, witness)
+            .unwrap();
+
+        let (unproven, _) = builder
+            .build::<SpendParameters, OutputParameters, _, i64>(&[extsk], &mut rng)
+            .unwrap()
+            .unwrap();
+        let bundle = unproven
+            .create_proofs(&spend_params, &output_params, &mut rng, ())
+            .apply_signatures(&mut rng, SIGHASH, &[ask])
+            .unwrap();
+        // A transaction from v5 on encodes one anchor, and not the anchor of each spend, so this
+        // is the bundle that a node verifies.
+        let received: Bundle<Authorized, _> = bundle.map_authorization_with_anchor(
+            (),
+            |_, _| anchor.inner(),
+            |_, proof| proof,
+            |_, proof| proof,
+            |_, signature| signature,
+            |_, authorization| authorization,
+        );
+
+        assert_eq!(received.shielded_spends().len(), SPENDS);
+        assert_eq!(received.shielded_outputs().len(), OUTPUTS);
+        let mut validator = BatchValidator::new();
+        assert!(validator.check_bundle(received, SIGHASH));
+        assert!(validator.validate(
+            &spend_params.verifying_key(),
+            &output_params.verifying_key(),
+            &mut rng,
+        ));
     }
 
     proptest! {
