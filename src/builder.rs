@@ -117,6 +117,64 @@ impl BundleType {
     }
 }
 
+/// The minimum numbers of spends and outputs that a [`Builder`] pads a non-empty transactional
+/// bundle to, with dummies.
+///
+/// This applies on top of the padding of the [`BundleType`], so it can only add dummies. It lets
+/// transactions with different numbers of genuine spends and outputs have the same shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Padding {
+    min_spends: usize,
+    min_outputs: usize,
+}
+
+impl Padding {
+    /// Only the padding that the [`BundleType`] prescribes.
+    pub const NONE: Padding = Padding::new(0, 0);
+
+    /// Pads to at least `min_spends` spends and `min_outputs` outputs.
+    pub const fn new(min_spends: usize, min_outputs: usize) -> Self {
+        Padding {
+            min_spends,
+            min_outputs,
+        }
+    }
+
+    /// The minimum number of spends.
+    pub const fn min_spends(&self) -> usize {
+        self.min_spends
+    }
+
+    /// The minimum number of outputs.
+    pub const fn min_outputs(&self) -> usize {
+        self.min_outputs
+    }
+
+    /// The numbers of spends and outputs of a bundle of type `bundle_type` with this padding,
+    /// given the numbers of genuine ones.
+    fn bundle_counts(
+        &self,
+        bundle_type: BundleType,
+        requested_spends: usize,
+        requested_outputs: usize,
+    ) -> Result<(usize, usize), Error> {
+        let spends = bundle_type
+            .num_spends(requested_spends)
+            .map_err(|_| Error::BundleTypeNotSatisfiable)?;
+        let outputs = bundle_type
+            .num_outputs(requested_spends, requested_outputs)
+            .map_err(|_| Error::BundleTypeNotSatisfiable)?;
+        let is_empty = spends == 0 && outputs == 0;
+        Ok(match bundle_type {
+            BundleType::Transactional { .. } if !is_empty => (
+                core::cmp::max(spends, self.min_spends),
+                core::cmp::max(outputs, self.min_outputs),
+            ),
+            BundleType::Transactional { .. } | BundleType::Coinbase => (spends, outputs),
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -634,6 +692,7 @@ pub struct Builder {
     outputs: Vec<OutputInfo>,
     zip212_enforcement: Zip212Enforcement,
     bundle_type: BundleType,
+    padding: Padding,
     anchor: BuilderAnchor,
 }
 
@@ -649,6 +708,7 @@ impl Builder {
             outputs: vec![],
             zip212_enforcement,
             bundle_type,
+            padding: Padding::NONE,
             anchor: BuilderAnchor::Fixed(anchor),
         }
     }
@@ -675,6 +735,29 @@ impl Builder {
             anchor: BuilderAnchor::Deferred,
             ..Self::new(zip212_enforcement, bundle_type, Anchor::empty_tree())
         }
+    }
+
+    /// Pads the bundle to the minimum numbers of spends and outputs of `padding`.
+    ///
+    /// Returns [`Error::BundleTypeNotSatisfiable`] for a coinbase bundle, which is never padded.
+    pub fn with_padding(mut self, padding: Padding) -> Result<Self, Error> {
+        match self.bundle_type {
+            BundleType::Transactional { .. } => {
+                self.padding = padding;
+                Ok(self)
+            }
+            BundleType::Coinbase => Err(Error::BundleTypeNotSatisfiable),
+        }
+    }
+
+    /// The numbers of spends and of outputs, in that order, that the built bundle will have,
+    /// dummies included.
+    ///
+    /// Returns [`Error::BundleTypeNotSatisfiable`] if the bundle type does not allow the spends
+    /// and outputs added so far.
+    pub fn bundle_counts(&self) -> Result<(usize, usize), Error> {
+        self.padding
+            .bundle_counts(self.bundle_type, self.spends.len(), self.outputs.len())
     }
 
     /// The anchor the built bundle carries: the fixed anchor, or the empty-tree root as a
@@ -815,9 +898,10 @@ impl Builder {
             BuilderAnchor::Fixed(anchor) => anchor,
             BuilderAnchor::Deferred => return Err(Error::AnchorDeferred),
         };
-        bundle::<SP, OP, _, _>(
+        padded_bundle::<SP, OP, _, _>(
             rng,
             self.bundle_type,
+            self.padding,
             self.zip212_enforcement,
             anchor,
             self.spends,
@@ -841,6 +925,7 @@ impl Builder {
             Zip212Enforcement::On => build_bundle(
                 rng,
                 self.bundle_type,
+                self.padding,
                 Zip212Enforcement::On,
                 anchor,
                 self.spends,
@@ -885,9 +970,35 @@ pub fn bundle<SP: SpendProver, OP: OutputProver, R: Rng, V: TryFrom<i64>>(
     outputs: Vec<OutputInfo>,
     extsks: &[ExtendedSpendingKey],
 ) -> Result<Option<(UnauthorizedBundle<V>, SaplingMetadata)>, Error> {
+    padded_bundle::<SP, OP, _, _>(
+        rng,
+        bundle_type,
+        Padding::NONE,
+        zip212_enforcement,
+        anchor,
+        spends,
+        outputs,
+        extsks,
+    )
+}
+
+/// Constructs a bundle as [`bundle`] does, with additional `padding`.
+#[cfg(feature = "circuit")]
+#[allow(clippy::too_many_arguments)]
+fn padded_bundle<SP: SpendProver, OP: OutputProver, R: Rng, V: TryFrom<i64>>(
+    rng: R,
+    bundle_type: BundleType,
+    padding: Padding,
+    zip212_enforcement: Zip212Enforcement,
+    anchor: Anchor,
+    spends: Vec<SpendInfo>,
+    outputs: Vec<OutputInfo>,
+    extsks: &[ExtendedSpendingKey],
+) -> Result<Option<(UnauthorizedBundle<V>, SaplingMetadata)>, Error> {
     build_bundle(
         rng,
         bundle_type,
+        padding,
         zip212_enforcement,
         anchor,
         spends,
@@ -955,9 +1066,11 @@ pub fn bundle<SP: SpendProver, OP: OutputProver, R: Rng, V: TryFrom<i64>>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_bundle<B, R: Rng>(
     mut rng: R,
     bundle_type: BundleType,
+    padding: Padding,
     zip212_enforcement: Zip212Enforcement,
     anchor: Anchor,
     spends: Vec<SpendInfo>,
@@ -986,14 +1099,10 @@ fn build_bundle<B, R: Rng>(
     }
 
     let requested_spend_count = spends.len();
-    let bundle_spend_count = bundle_type
-        .num_spends(requested_spend_count)
-        .map_err(|_| Error::BundleTypeNotSatisfiable)?;
-
     let requested_output_count = outputs.len();
-    let bundle_output_count = bundle_type
-        .num_outputs(spends.len(), requested_output_count)
-        .map_err(|_| Error::BundleTypeNotSatisfiable)?;
+    let (bundle_spend_count, bundle_output_count) =
+        padding.bundle_counts(bundle_type, requested_spend_count, requested_output_count)?;
+    assert!(requested_spend_count <= bundle_spend_count);
     assert!(requested_output_count <= bundle_output_count);
 
     // Set up the transaction metadata that will be used to record how
@@ -2452,5 +2561,146 @@ mod deferred_anchor_tests {
             StdRng::seed_from_u64(4),
         );
         assert!(matches!(result, Err(Error::AnchorDeferred)));
+    }
+}
+
+#[cfg(test)]
+mod padding_tests {
+    use alloc::vec::Vec;
+
+    use incrementalmerkletree::Position;
+    use proptest::{collection::vec, prelude::*};
+    use rand::{rngs::StdRng, SeedableRng};
+
+    use crate::{
+        note::testing::arb_positive_note, note_encryption::Zip212Enforcement,
+        zip32::testing::arb_extended_spending_key, Note,
+    };
+
+    use super::{Builder, BundleType, Error, Padding};
+
+    #[cfg(feature = "circuit")]
+    use super::testing::{prove_with_mocks, two_spend_builder};
+
+    /// More than the most spends or outputs that these tests add or pad to.
+    const COUNT_LIMIT: usize = 6;
+
+    /// The most that a note in these tests is worth: the money supply, so that no value balance
+    /// overflows.
+    const MAX_VALUE: u64 = 21_000_000 * 100_000_000;
+
+    fn arb_padding() -> impl Strategy<Value = Padding> {
+        (0..COUNT_LIMIT, 0..COUNT_LIMIT)
+            .prop_map(|(min_spends, min_outputs)| Padding::new(min_spends, min_outputs))
+    }
+
+    fn arb_notes() -> impl Strategy<Value = Vec<Note>> {
+        vec(arb_positive_note(MAX_VALUE), 0..COUNT_LIMIT)
+    }
+
+    fn deferred_builder(bundle_type: BundleType) -> Builder {
+        Builder::new_with_anchor_deferred(Zip212Enforcement::On, bundle_type)
+    }
+
+    /// Adds an output like each of `notes`.
+    fn add_outputs(builder: &mut Builder, notes: &[Note]) {
+        for note in notes {
+            builder
+                .add_output(None, note.recipient(), note.value(), [0; 512])
+                .unwrap();
+        }
+    }
+
+    proptest! {
+        /// Padding only adds dummies: a bundle has at least the padded counts and at least the
+        /// counts it has without padding, no more than either requires, and none if it is empty.
+        #[test]
+        fn a_bundle_is_padded_to_the_minimum_counts(
+            extsk in arb_extended_spending_key(),
+            exp_spent in arb_notes(),
+            exp_paid in arb_notes(),
+            padding in arb_padding(),
+            rng_seed in any::<[u8; 32]>(),
+        ) {
+            let dfvk = extsk.to_diversifiable_full_viewing_key();
+            let mut builder = deferred_builder(BundleType::DEFAULT);
+            for (position, note) in (0u64..).zip(&exp_spent) {
+                let fvk = dfvk.fvk().clone();
+                builder
+                    .add_spend_unwitnessed(fvk, note.clone(), Position::from(position))
+                    .unwrap();
+            }
+            add_outputs(&mut builder, &exp_paid);
+            let (unpadded_spends, unpadded_outputs) = builder.bundle_counts().unwrap();
+            let exp_counts = if exp_spent.is_empty() && exp_paid.is_empty() {
+                (0, 0)
+            } else {
+                (
+                    unpadded_spends.max(padding.min_spends()),
+                    unpadded_outputs.max(padding.min_outputs()),
+                )
+            };
+
+            let builder = builder.with_padding(padding).unwrap();
+            let counts = builder.bundle_counts().unwrap();
+            let (bundle, meta) = builder
+                .build_for_pczt(StdRng::from_seed(rng_seed))
+                .unwrap();
+
+            prop_assert_eq!(counts, exp_counts);
+            prop_assert_eq!((bundle.spends().len(), bundle.outputs().len()), exp_counts);
+            // Only a dummy spend of a deferred bundle has a witness.
+            let genuine = bundle.spends().iter().filter(|spend| spend.witness().is_none());
+            prop_assert_eq!(genuine.count(), exp_spent.len());
+            for (i, exp_note) in exp_spent.iter().enumerate() {
+                let spend = &bundle.spends()[meta.spend_index(i).unwrap()];
+                prop_assert_eq!(*spend.value(), Some(exp_note.value()));
+            }
+            for (i, exp_note) in exp_paid.iter().enumerate() {
+                let output = &bundle.outputs()[meta.output_index(i).unwrap()];
+                prop_assert_eq!(*output.value(), Some(exp_note.value()));
+            }
+        }
+
+        /// A bundle that is proved as it is built has the same padding, and only its genuine
+        /// spends need a key to sign them.
+        #[cfg(feature = "circuit")]
+        #[test]
+        fn a_padded_bundle_can_be_proved_and_signed(
+            extsk in arb_extended_spending_key(),
+            paid in arb_notes(),
+            padding in arb_padding(),
+            rng_seed in any::<[u8; 32]>(),
+            sighash in any::<[u8; 32]>(),
+        ) {
+            let mut rng = StdRng::from_seed(rng_seed);
+            let ask = extsk.expsk().ask().clone();
+            let extsks = [extsk.clone(), extsk];
+            let mut builder = two_spend_builder(&extsks).with_padding(padding).unwrap();
+            add_outputs(&mut builder, &paid);
+            let exp_counts = builder.bundle_counts().unwrap();
+
+            let bundle = prove_with_mocks::<i64>(builder, &extsks, &mut rng)
+                .apply_signatures(&mut rng, sighash, &[ask])
+                .unwrap();
+
+            let counts = (
+                bundle.shielded_spends().len(),
+                bundle.shielded_outputs().len(),
+            );
+            prop_assert_eq!(counts, exp_counts);
+            for spend in bundle.shielded_spends() {
+                prop_assert!(spend.rk().verify(&sighash, spend.spend_auth_sig()).is_ok());
+            }
+        }
+
+        #[test]
+        fn a_coinbase_bundle_refuses_padding(padding in arb_padding()) {
+            let builder = deferred_builder(BundleType::Coinbase);
+
+            let result = builder.with_padding(padding);
+
+            prop_assert_eq!(result.err(), Some(Error::BundleTypeNotSatisfiable));
+        }
     }
 }

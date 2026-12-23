@@ -7,6 +7,10 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+- `sapling_crypto::builder::Padding`
+- `sapling_crypto::builder::Builder::{with_padding, bundle_counts}`
+
 ## [0.10.0] - 2026-12-13
 
 The API is unchanged from `0.10.0-pre.0`. The changes since `0.9.0` are listed
