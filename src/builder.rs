@@ -2607,7 +2607,7 @@ mod padding_tests {
             bundle::{Authorized, Bundle},
             circuit::{Output, OutputParameters, Spend, SpendParameters},
             note_encryption::Zip212Enforcement,
-            testing::arb_node,
+            testing::{arb_anchor, arb_node},
             value::NoteValue,
             zip32::ExtendedSpendingKey,
             Anchor, BatchValidator, MerklePath, Rseed, NOTE_COMMITMENT_TREE_DEPTH,
@@ -2639,35 +2639,6 @@ mod padding_tests {
                 .add_output(None, note.recipient(), note.value(), [0; 512])
                 .unwrap();
         }
-    }
-
-    /// Building a spend checks its witness against the anchor of the bundle, except for a
-    /// zero-valued note, whose anchor the Spend circuit does not constrain.
-    #[cfg(feature = "circuit")]
-    #[test]
-    fn building_a_spend_checks_its_witness_against_the_anchor() {
-        let build = |value: u64, anchor: Option<Anchor>| {
-            let mut rng = StdRng::seed_from_u64(0);
-            let extsk = ExtendedSpendingKey::master(&[7; 32]).unwrap();
-            let (_, recipient) = extsk.default_address();
-            let value = NoteValue::from_raw(value);
-            let note = Note::from_parts(recipient, value, Rseed::AfterZip212([3; 32]));
-            let witness = arbitrary_witness(42);
-            let anchor = anchor.unwrap_or_else(|| anchor_of(&note, &witness));
-            let proof_generation_key = extsk.expsk().proof_generation_key();
-            SpendInfo::new(full_viewing_key(&extsk), note, witness)
-                .prepare(&mut rng)
-                .build::<SpendParameters, _>(Some(proof_generation_key), anchor, &mut rng)
-                .map(|spend| Anchor::from(*spend.anchor()))
-        };
-        let other_anchor = Anchor::empty_tree();
-
-        assert!(build(5_000, None).is_ok());
-        assert_eq!(
-            build(5_000, Some(other_anchor)).unwrap_err(),
-            Error::AnchorMismatch
-        );
-        assert_eq!(build(0, Some(other_anchor)).unwrap(), other_anchor);
     }
 
     /// Parameters for both circuits. They do not come from the trusted setup, so their proofs are
@@ -2832,6 +2803,36 @@ mod padding_tests {
             for spend in bundle.shielded_spends() {
                 prop_assert!(spend.rk().verify(&sighash, spend.spend_auth_sig()).is_ok());
             }
+        }
+
+        /// Building a spend checks its witness against the anchor of the bundle, except for a
+        /// zero-valued note, whose anchor the Spend circuit does not constrain.
+        #[cfg(feature = "circuit")]
+        #[test]
+        fn building_a_spend_checks_its_witness_against_the_anchor(
+            extsk in arb_extended_spending_key(),
+            note in arb_positive_note(MAX_VALUE),
+            siblings in vec(arb_node(), usize::from(NOTE_COMMITMENT_TREE_DEPTH)),
+            position in any::<u32>().prop_map(|p| Position::from(u64::from(p))),
+            other_anchor in arb_anchor(),
+            rng_seed in any::<[u8; 32]>(),
+        ) {
+            let witness = MerklePath::from_parts(siblings, position).unwrap();
+            let anchor = anchor_of(&note, &witness);
+            prop_assume!(other_anchor != anchor);
+            let zero_note = Note::from_parts(note.recipient(), NoteValue::ZERO, *note.rseed());
+            let build = |note: Note, anchor: Anchor| {
+                let mut rng = StdRng::from_seed(rng_seed);
+                let proof_generation_key = extsk.expsk().proof_generation_key();
+                SpendInfo::new(full_viewing_key(&extsk), note, witness.clone())
+                    .prepare(&mut rng)
+                    .build::<SpendParameters, _>(Some(proof_generation_key), anchor, &mut rng)
+                    .map(|spend| Anchor::from(*spend.anchor()))
+            };
+
+            prop_assert_eq!(build(note.clone(), anchor).unwrap(), anchor);
+            prop_assert_eq!(build(note, other_anchor).unwrap_err(), Error::AnchorMismatch);
+            prop_assert_eq!(build(zero_note, other_anchor).unwrap(), other_anchor);
         }
 
         /// A transaction from v5 on encodes one anchor for all of its spends, so a dummy spend
