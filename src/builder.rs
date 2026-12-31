@@ -1722,14 +1722,26 @@ impl<V> Bundle<InProgress<Proven, PartiallyAuthorized>, V> {
 /// Setup that the test modules of this file share.
 #[cfg(test)]
 mod test_setup {
+    use alloc::vec::Vec;
+
     use incrementalmerkletree::{Hashable, Position};
+    use proptest::{collection::vec, prelude::*};
 
     use crate::{
-        keys::FullViewingKey, note_encryption::Zip212Enforcement, zip32::ExtendedSpendingKey,
-        Anchor, MerklePath, Node, Note, NOTE_COMMITMENT_TREE_DEPTH,
+        keys::FullViewingKey, note::testing::arb_positive_note, note_encryption::Zip212Enforcement,
+        zip32::ExtendedSpendingKey, Anchor, MerklePath, Node, Note, NOTE_COMMITMENT_TREE_DEPTH,
     };
 
     use super::{Builder, BundleType};
+
+    /// The exclusive upper bound of the number of notes that [`arb_notes`] generates, and of the
+    /// numbers of spends and outputs that the padding tests add or pad to.
+    pub(super) const COUNT_LIMIT: usize = 6;
+
+    /// The most that a generated note in these tests is worth: the limit of the money supply, in
+    /// zatoshis. The value balance of the notes that [`arb_notes`] generates therefore stays far
+    /// inside the range of `i64`.
+    pub(super) const MAX_VALUE: u64 = 21_000_000 * 100_000_000;
 
     /// A builder whose anchor is deferred.
     pub(super) fn deferred_builder(bundle_type: BundleType) -> Builder {
@@ -1752,6 +1764,32 @@ mod test_setup {
     /// The anchor that `witness` roots `note` to.
     pub(super) fn anchor_of(note: &Note, witness: &MerklePath) -> Anchor {
         Anchor::from(witness.root(Node::from_cmu(&note.cmu())))
+    }
+
+    pub(super) fn arb_notes() -> impl Strategy<Value = Vec<Note>> {
+        vec(arb_positive_note(MAX_VALUE), 0..COUNT_LIMIT)
+    }
+
+    /// Adds a spend of each of `notes` with `fvk` to a builder whose anchor is deferred.
+    pub(super) fn add_unwitnessed_spends(
+        builder: &mut Builder,
+        fvk: &FullViewingKey,
+        notes: &[Note],
+    ) {
+        for (position, note) in (0u64..).zip(notes) {
+            builder
+                .add_spend_unwitnessed(fvk.clone(), note.clone(), Position::from(position))
+                .unwrap();
+        }
+    }
+
+    /// Adds an output like each of `notes`.
+    pub(super) fn add_outputs(builder: &mut Builder, notes: &[Note]) {
+        for note in notes {
+            builder
+                .add_output(None, note.recipient(), note.value(), [0; 512])
+                .unwrap();
+        }
     }
 }
 
@@ -2671,49 +2709,46 @@ mod deferred_anchor_tests {
 
 #[cfg(test)]
 mod padding_tests {
-    use alloc::vec::Vec;
-
-    use incrementalmerkletree::Position;
-    use proptest::{collection::vec, prelude::*};
+    use proptest::prelude::*;
     use rand::{rngs::StdRng, SeedableRng};
 
     use crate::{
-        keys::FullViewingKey, note::testing::arb_positive_note, note_encryption::Zip212Enforcement,
-        value::NoteValue, zip32::testing::arb_extended_spending_key, Anchor, Note,
+        keys::FullViewingKey, note_encryption::Zip212Enforcement, value::NoteValue,
+        zip32::testing::arb_extended_spending_key, Anchor, Note,
     };
 
     use super::{
-        test_setup::{arbitrary_witness, deferred_builder, full_viewing_key},
+        test_setup::{
+            add_outputs, add_unwitnessed_spends, arb_notes, arbitrary_witness, deferred_builder,
+            full_viewing_key, COUNT_LIMIT,
+        },
         Builder, BundleType, Error, Padding,
     };
 
     #[cfg(feature = "circuit")]
     use {
         super::{
-            test_setup::anchor_of,
+            test_setup::{anchor_of, MAX_VALUE},
             testing::{prove_with_mocks, two_spend_builder},
             SpendInfo,
         },
         crate::{
             bundle::{Authorized, Bundle},
             circuit::{Output, OutputParameters, Spend, SpendParameters},
+            note::testing::arb_positive_note,
             prover::mock::{MockOutputProver, MockSpendProver},
             testing::{arb_anchor, arb_node},
             zip32::ExtendedSpendingKey,
             BatchValidator, CommitmentTree, IncrementalWitness, MerklePath, Node, Rseed,
             SaplingVerificationContext, NOTE_COMMITMENT_TREE_DEPTH,
         },
+        alloc::vec::Vec,
         bls12_381::Bls12,
         groth16::{generate_random_parameters, Proof},
+        incrementalmerkletree::Position,
+        proptest::collection::vec,
         std::sync::OnceLock,
     };
-
-    /// More than the most spends or outputs that these tests add or pad to.
-    const COUNT_LIMIT: usize = 6;
-
-    /// The most that a note in these tests is worth: the money supply, so that no value balance
-    /// overflows.
-    const MAX_VALUE: u64 = 21_000_000 * 100_000_000;
 
     /// The message that every signature in the tests with real proofs signs.
     #[cfg(feature = "circuit")]
@@ -2744,19 +2779,6 @@ mod padding_tests {
         }
     }
 
-    fn arb_notes() -> impl Strategy<Value = Vec<Note>> {
-        vec(arb_positive_note(MAX_VALUE), 0..COUNT_LIMIT)
-    }
-
-    /// Adds a spend of each of `notes` with `fvk` to a builder whose anchor is deferred.
-    fn add_unwitnessed_spends(builder: &mut Builder, fvk: &FullViewingKey, notes: &[Note]) {
-        for (position, note) in (0u64..).zip(notes) {
-            builder
-                .add_spend_unwitnessed(fvk.clone(), note.clone(), Position::from(position))
-                .unwrap();
-        }
-    }
-
     /// Adds a spend with `fvk` of a zero-valued note like each of `notes` to a builder whose anchor
     /// is fixed. A builder accepts any witness for a zero-valued note.
     fn add_zero_valued_spends(builder: &mut Builder, fvk: &FullViewingKey, notes: &[Note]) {
@@ -2764,15 +2786,6 @@ mod padding_tests {
             let note = Note::from_parts(note.recipient(), NoteValue::ZERO, *note.rseed());
             builder
                 .add_spend(fvk.clone(), note, arbitrary_witness(position))
-                .unwrap();
-        }
-    }
-
-    /// Adds an output like each of `notes`.
-    fn add_outputs(builder: &mut Builder, notes: &[Note]) {
-        for note in notes {
-            builder
-                .add_output(None, note.recipient(), note.value(), [0; 512])
                 .unwrap();
         }
     }
