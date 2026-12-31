@@ -43,7 +43,8 @@ const MIN_SHIELDED_OUTPUTS: usize = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BundleType {
     /// A transactional bundle will be padded if necessary to contain at least 2 outputs,
-    /// irrespective of whether any genuine outputs are required.
+    /// irrespective of whether any genuine outputs are required. A builder also pads a
+    /// non-empty bundle to the minimums of `padding`.
     Transactional {
         /// A flag that, when set to `true`, indicates that the resulting bundle should be
         /// produced with the minimum required number of spends (1) and outputs (2 with
@@ -52,6 +53,16 @@ pub enum BundleType {
         /// been added, all of the spends and outputs in the resulting bundle will be
         /// dummies.
         bundle_required: bool,
+        /// The minimum numbers of spends and of outputs to which a builder pads the bundle
+        /// with dummies, if the bundle is not empty.
+        ///
+        /// These minimums apply on top of the minimum of 2 outputs, so they can only add
+        /// dummies.
+        ///
+        /// The Prover proves a dummy spend against the anchor of the bundle, as it proves a
+        /// genuine spend. A caller therefore needs an anchor that is valid on chain for
+        /// every bundle that has a spend, even if the only spends are dummies.
+        padding: Padding,
     },
     /// A coinbase bundle is required to have no spends. No output padding is performed.
     Coinbase,
@@ -62,22 +73,33 @@ impl BundleType {
     /// bundle to be produced if no spends or outputs have been added to the bundle.
     pub const DEFAULT: BundleType = BundleType::Transactional {
         bundle_required: false,
+        padding: Padding::NONE,
     };
 
     /// Returns the number of logical spends that a builder will produce in constructing a bundle
-    /// of this type, given the specified numbers of spends and outputs.
+    /// of this type, given the specified numbers of spends and outputs. The returned number
+    /// includes dummy spends.
     ///
     /// Returns an error if the specified number of spends and outputs is incompatible with
     /// this bundle type.
-    pub fn num_spends(&self, requested_spends: usize) -> Result<usize, &'static str> {
+    pub fn num_spends(
+        &self,
+        requested_spends: usize,
+        requested_outputs: usize,
+    ) -> Result<usize, &'static str> {
         match self {
-            BundleType::Transactional { bundle_required } => {
-                Ok(if *bundle_required || requested_spends > 0 {
-                    core::cmp::max(requested_spends, 1)
+            BundleType::Transactional {
+                bundle_required,
+                padding,
+            } => Ok(
+                if *bundle_required || requested_spends > 0 || requested_outputs > 0 {
+                    requested_spends
+                        .max(padding.min_spends)
+                        .max(usize::from(*bundle_required))
                 } else {
                     0
-                })
-            }
+                },
+            ),
             BundleType::Coinbase => {
                 if requested_spends == 0 {
                     Ok(0)
@@ -89,7 +111,8 @@ impl BundleType {
     }
 
     /// Returns the number of logical outputs that a builder will produce in constructing a bundle
-    /// of this type, given the specified numbers of spends and outputs.
+    /// of this type, given the specified numbers of spends and outputs. The returned number
+    /// includes dummy outputs.
     ///
     /// Returns an error if the specified number of spends and outputs is incompatible with
     /// this bundle type.
@@ -99,9 +122,14 @@ impl BundleType {
         requested_outputs: usize,
     ) -> Result<usize, &'static str> {
         match self {
-            BundleType::Transactional { bundle_required } => Ok(
+            BundleType::Transactional {
+                bundle_required,
+                padding,
+            } => Ok(
                 if *bundle_required || requested_spends > 0 || requested_outputs > 0 {
-                    core::cmp::max(requested_outputs, MIN_SHIELDED_OUTPUTS)
+                    requested_outputs
+                        .max(MIN_SHIELDED_OUTPUTS)
+                        .max(padding.min_outputs)
                 } else {
                     0
                 },
@@ -115,13 +143,29 @@ impl BundleType {
             }
         }
     }
+
+    /// The numbers of spends and of outputs, in that order, that a builder will produce in
+    /// constructing a bundle of this type, given the specified numbers of spends and outputs.
+    fn bundle_counts(
+        &self,
+        requested_spends: usize,
+        requested_outputs: usize,
+    ) -> Result<(usize, usize), Error> {
+        self.num_spends(requested_spends, requested_outputs)
+            .and_then(|spends| {
+                let outputs = self.num_outputs(requested_spends, requested_outputs)?;
+                Ok((spends, outputs))
+            })
+            .map_err(|_| Error::BundleTypeNotSatisfiable)
+    }
 }
 
 /// The minimum numbers of spends and outputs that a [`Builder`] pads a non-empty transactional
 /// bundle to, with dummies.
 ///
-/// This applies on top of the padding of the [`BundleType`], so it can only add dummies. It lets
-/// transactions with different numbers of genuine spends and outputs have the same shape.
+/// These minimums apply on top of the two outputs that [`BundleType::Transactional`] prescribes, so
+/// they can only add dummies. With the same minimums, transactions with different numbers of genuine
+/// spends and outputs can have the same shape.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Padding {
     min_spends: usize,
@@ -129,7 +173,7 @@ pub struct Padding {
 }
 
 impl Padding {
-    /// Only the padding that the [`BundleType`] prescribes.
+    /// Only the two outputs that [`BundleType::Transactional`] prescribes.
     pub const NONE: Padding = Padding::new(0, 0);
 
     /// Pads to at least `min_spends` spends and `min_outputs` outputs.
@@ -148,30 +192,6 @@ impl Padding {
     /// The minimum number of outputs.
     pub const fn min_outputs(&self) -> usize {
         self.min_outputs
-    }
-
-    /// The numbers of spends and outputs of a bundle of type `bundle_type` with this padding,
-    /// given the numbers of genuine ones.
-    fn bundle_counts(
-        &self,
-        bundle_type: BundleType,
-        requested_spends: usize,
-        requested_outputs: usize,
-    ) -> Result<(usize, usize), Error> {
-        let spends = bundle_type
-            .num_spends(requested_spends)
-            .map_err(|_| Error::BundleTypeNotSatisfiable)?;
-        let outputs = bundle_type
-            .num_outputs(requested_spends, requested_outputs)
-            .map_err(|_| Error::BundleTypeNotSatisfiable)?;
-        let is_empty = spends == 0 && outputs == 0;
-        Ok(match bundle_type {
-            BundleType::Transactional { .. } if !is_empty => (
-                core::cmp::max(spends, self.min_spends),
-                core::cmp::max(outputs, self.min_outputs),
-            ),
-            BundleType::Transactional { .. } | BundleType::Coinbase => (spends, outputs),
-        })
     }
 }
 
@@ -701,7 +721,6 @@ pub struct Builder {
     outputs: Vec<OutputInfo>,
     zip212_enforcement: Zip212Enforcement,
     bundle_type: BundleType,
-    padding: Padding,
     anchor: BuilderAnchor,
 }
 
@@ -717,7 +736,6 @@ impl Builder {
             outputs: vec![],
             zip212_enforcement,
             bundle_type,
-            padding: Padding::NONE,
             anchor: BuilderAnchor::Fixed(anchor),
         }
     }
@@ -746,19 +764,26 @@ impl Builder {
         }
     }
 
-    /// Pads the bundle to the minimum numbers of spends and outputs of `padding`.
+    /// Pads the bundle to the minimum numbers of spends and outputs of `padding`, which replaces
+    /// the padding of the bundle type that the caller gave to [`Self::new`] or
+    /// [`Self::new_with_anchor_deferred`].
     ///
-    /// A dummy spend is proved against the anchor of the bundle, as a genuine one is. If
-    /// `padding` requires spends, the anchor must therefore be valid on chain even for a bundle
-    /// with no genuine spend.
+    /// The Prover proves a dummy spend against the anchor of the bundle, as it proves a genuine
+    /// spend. A caller therefore needs an anchor that is valid on chain for every bundle that has a
+    /// spend, even if the only spends are dummies.
     ///
     /// Returns [`Error::BundleTypeNotSatisfiable`] for a coinbase bundle, which is never padded.
-    pub fn with_padding(mut self, padding: Padding) -> Result<Self, Error> {
+    pub fn with_padding(self, padding: Padding) -> Result<Self, Error> {
         match self.bundle_type {
-            BundleType::Transactional { .. } => {
-                self.padding = padding;
-                Ok(self)
-            }
+            BundleType::Transactional {
+                bundle_required, ..
+            } => Ok(Builder {
+                bundle_type: BundleType::Transactional {
+                    bundle_required,
+                    padding,
+                },
+                ..self
+            }),
             BundleType::Coinbase => Err(Error::BundleTypeNotSatisfiable),
         }
     }
@@ -769,8 +794,8 @@ impl Builder {
     /// Returns [`Error::BundleTypeNotSatisfiable`] if the bundle type does not allow the spends
     /// and outputs added so far.
     pub fn bundle_counts(&self) -> Result<(usize, usize), Error> {
-        self.padding
-            .bundle_counts(self.bundle_type, self.spends.len(), self.outputs.len())
+        self.bundle_type
+            .bundle_counts(self.spends.len(), self.outputs.len())
     }
 
     /// The anchor the built bundle carries: the fixed anchor, or the empty-tree root as a
@@ -911,10 +936,9 @@ impl Builder {
             BuilderAnchor::Fixed(anchor) => anchor,
             BuilderAnchor::Deferred => return Err(Error::AnchorDeferred),
         };
-        padded_bundle::<SP, OP, _, _>(
+        bundle::<SP, OP, _, _>(
             rng,
             self.bundle_type,
-            self.padding,
             self.zip212_enforcement,
             anchor,
             self.spends,
@@ -938,7 +962,6 @@ impl Builder {
             Zip212Enforcement::On => build_bundle(
                 rng,
                 self.bundle_type,
-                self.padding,
                 Zip212Enforcement::On,
                 anchor,
                 self.spends,
@@ -983,35 +1006,9 @@ pub fn bundle<SP: SpendProver, OP: OutputProver, R: Rng, V: TryFrom<i64>>(
     outputs: Vec<OutputInfo>,
     extsks: &[ExtendedSpendingKey],
 ) -> Result<Option<(UnauthorizedBundle<V>, SaplingMetadata)>, Error> {
-    padded_bundle::<SP, OP, _, _>(
-        rng,
-        bundle_type,
-        Padding::NONE,
-        zip212_enforcement,
-        anchor,
-        spends,
-        outputs,
-        extsks,
-    )
-}
-
-/// Constructs a bundle as [`bundle`] does, with additional `padding`.
-#[cfg(feature = "circuit")]
-#[allow(clippy::too_many_arguments)]
-fn padded_bundle<SP: SpendProver, OP: OutputProver, R: Rng, V: TryFrom<i64>>(
-    rng: R,
-    bundle_type: BundleType,
-    padding: Padding,
-    zip212_enforcement: Zip212Enforcement,
-    anchor: Anchor,
-    spends: Vec<SpendInfo>,
-    outputs: Vec<OutputInfo>,
-    extsks: &[ExtendedSpendingKey],
-) -> Result<Option<(UnauthorizedBundle<V>, SaplingMetadata)>, Error> {
     build_bundle(
         rng,
         bundle_type,
-        padding,
         zip212_enforcement,
         anchor,
         spends,
@@ -1079,11 +1076,9 @@ fn padded_bundle<SP: SpendProver, OP: OutputProver, R: Rng, V: TryFrom<i64>>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_bundle<B, R: Rng>(
     mut rng: R,
     bundle_type: BundleType,
-    padding: Padding,
     zip212_enforcement: Zip212Enforcement,
     anchor: Anchor,
     spends: Vec<SpendInfo>,
@@ -1114,7 +1109,7 @@ fn build_bundle<B, R: Rng>(
     let requested_spend_count = spends.len();
     let requested_output_count = outputs.len();
     let (bundle_spend_count, bundle_output_count) =
-        padding.bundle_counts(bundle_type, requested_spend_count, requested_output_count)?;
+        bundle_type.bundle_counts(requested_spend_count, requested_output_count)?;
     assert!(requested_spend_count <= bundle_spend_count);
     assert!(requested_output_count <= bundle_output_count);
 
@@ -2136,7 +2131,7 @@ mod deferred_anchor_tests {
 
     use super::{
         test_setup::{anchor_of, arbitrary_witness, deferred_builder, full_viewing_key},
-        Builder, BundleType, Error,
+        Builder, BundleType, Error, Padding,
     };
 
     /// The position of the spent note in every test, away from zero so that a nullifier
@@ -2269,6 +2264,7 @@ mod deferred_anchor_tests {
     fn a_deferred_bundle_keeps_its_padding_spend_witness() {
         let builder = deferred_builder(BundleType::Transactional {
             bundle_required: true,
+            padding: Padding::NONE,
         });
         let (bundle, _) = builder.build_for_pczt(StdRng::seed_from_u64(1)).unwrap();
         assert!(bundle.anchor_deferred());
@@ -2588,29 +2584,28 @@ mod padding_tests {
     use rand::{rngs::StdRng, SeedableRng};
 
     use crate::{
-        note::testing::arb_positive_note, zip32::testing::arb_extended_spending_key, Note,
+        keys::FullViewingKey, note::testing::arb_positive_note, note_encryption::Zip212Enforcement,
+        value::NoteValue, zip32::testing::arb_extended_spending_key, Anchor, Note,
     };
 
     use super::{
-        test_setup::{deferred_builder, full_viewing_key},
+        test_setup::{arbitrary_witness, deferred_builder, full_viewing_key},
         Builder, BundleType, Error, Padding,
     };
 
     #[cfg(feature = "circuit")]
     use {
         super::{
-            test_setup::{anchor_of, arbitrary_witness},
+            test_setup::anchor_of,
             testing::{prove_with_mocks, two_spend_builder},
             SpendInfo,
         },
         crate::{
             bundle::{Authorized, Bundle},
             circuit::{Output, OutputParameters, Spend, SpendParameters},
-            note_encryption::Zip212Enforcement,
             testing::{arb_anchor, arb_node},
-            value::NoteValue,
             zip32::ExtendedSpendingKey,
-            Anchor, BatchValidator, MerklePath, Rseed, NOTE_COMMITMENT_TREE_DEPTH,
+            BatchValidator, MerklePath, Rseed, NOTE_COMMITMENT_TREE_DEPTH,
         },
         bls12_381::Bls12,
         groth16::generate_random_parameters,
@@ -2630,6 +2625,17 @@ mod padding_tests {
 
     fn arb_notes() -> impl Strategy<Value = Vec<Note>> {
         vec(arb_positive_note(MAX_VALUE), 0..COUNT_LIMIT)
+    }
+
+    /// Adds a spend with `fvk` of a zero-valued note like each of `notes` to a builder whose anchor
+    /// is fixed. A builder accepts any witness for a zero-valued note.
+    fn add_zero_valued_spends(builder: &mut Builder, fvk: &FullViewingKey, notes: &[Note]) {
+        for (position, note) in (0u64..).zip(notes) {
+            let note = Note::from_parts(note.recipient(), NoteValue::ZERO, *note.rseed());
+            builder
+                .add_spend(fvk.clone(), note, arbitrary_witness(position))
+                .unwrap();
+        }
     }
 
     /// Adds an output like each of `notes`.
@@ -2850,10 +2856,8 @@ mod padding_tests {
             let anchor = spent
                 .as_ref()
                 .map_or_else(Anchor::empty_tree, |note| anchor_of(note, &path));
-            let bundle_type = BundleType::Transactional { bundle_required: true };
-            let mut builder = Builder::new(Zip212Enforcement::On, bundle_type, anchor)
-                .with_padding(padding)
-                .unwrap();
+            let bundle_type = BundleType::Transactional { bundle_required: true, padding };
+            let mut builder = Builder::new(Zip212Enforcement::On, bundle_type, anchor);
             if let Some(note) = spent {
                 builder.add_spend(full_viewing_key(&extsk), note, path).unwrap();
             }
@@ -2871,6 +2875,32 @@ mod padding_tests {
                 prop_assert_eq!(*spend.anchor(), anchor.inner());
                 prop_assert_eq!(spend.zkproof().anchor, Some(anchor.inner()));
             }
+        }
+
+        /// A caller can give the padding in the bundle type, or set it afterwards. A padding that
+        /// the caller sets afterwards replaces that of the bundle type.
+        #[test]
+        fn padding_can_be_set_after_the_bundle_type(
+            extsk in arb_extended_spending_key(),
+            spent in arb_notes(),
+            paid in arb_notes(),
+            bundle_required in any::<bool>(),
+            replaced in arb_padding(),
+            padding in arb_padding(),
+        ) {
+            let new_builder = |padding| {
+                let bundle_type = BundleType::Transactional { bundle_required, padding };
+                let mut builder =
+                    Builder::new(Zip212Enforcement::On, bundle_type, Anchor::empty_tree());
+                add_zero_valued_spends(&mut builder, &full_viewing_key(&extsk), &spent);
+                add_outputs(&mut builder, &paid);
+                builder
+            };
+            let exp_counts = new_builder(padding).bundle_counts();
+
+            let builder = new_builder(replaced).with_padding(padding).unwrap();
+
+            prop_assert_eq!(builder.bundle_counts(), exp_counts);
         }
 
         #[test]

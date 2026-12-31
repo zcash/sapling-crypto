@@ -7,6 +7,13 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Changed
+- `sapling_crypto::builder::BundleType::Transactional` has a new `padding` field.
+- `sapling_crypto::builder::BundleType::num_spends` has a new `requested_outputs`
+  argument.
+- `sapling_crypto::builder::BundleType::{num_spends, num_outputs}` now include the
+  minimums of the `padding` field.
+
 ## [0.10.1] - 2026-12-23
 
 ### Added
