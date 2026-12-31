@@ -9,6 +9,7 @@ and this library adheres to Rust's notion of
 
 ### Added
 - `sapling_crypto::builder::Padding::DEFAULT`
+- `sapling_crypto::builder::Builder::try_value_balance`
 
 ### Changed
 - `sapling_crypto::builder::BundleType::Transactional` has a new `padding` field.
@@ -28,6 +29,10 @@ and this library adheres to Rust's notion of
 ### Removed
 - `sapling_crypto::builder::Padding::NONE`. Use `Padding::DEFAULT` for a bundle with at
   least two outputs.
+
+### Fixed
+- `sapling_crypto::builder::Builder::{add_spend, add_spend_unwitnessed, add_output}`
+  now leave the value balance of the builder unchanged when they return an error.
 
 ## [0.10.1] - 2026-12-23
 

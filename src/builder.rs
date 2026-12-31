@@ -775,6 +775,8 @@ enum BuilderAnchor {
 
 /// A mutable builder type for constructing Sapling bundles.
 pub struct Builder {
+    /// The value of `spends` minus the value of `outputs`. Every method that changes it checks
+    /// that it fits `i64`.
     value_balance: ValueSum,
     spends: Vec<SpendInfo>,
     outputs: Vec<OutputInfo>,
@@ -886,10 +888,12 @@ impl Builder {
         &self.outputs
     }
 
-    /// Returns the net value represented by the spends and outputs added to this builder,
-    /// or an error if the values added to this builder overflow the range of a Zcash
-    /// monetary amount.
-    fn try_value_balance<V: TryFrom<i64>>(&self) -> Result<V, Error> {
+    /// Returns the net value represented by the spends and outputs added to this builder: the
+    /// value of the spends minus the value of the outputs.
+    ///
+    /// Returns [`Error::InvalidAmount`] if the conversion of the net value to `V` fails. The net
+    /// value always fits `i64`.
+    pub fn try_value_balance<V: TryFrom<i64>>(&self) -> Result<V, Error> {
         self.value_balance
             .try_into()
             .map_err(|_| ())
@@ -897,17 +901,30 @@ impl Builder {
             .map_err(|()| Error::InvalidAmount)
     }
 
-    /// Returns the net value represented by the spends and outputs added to this builder.
+    /// Returns the net value represented by the spends and outputs added to this builder: the
+    /// value of the spends minus the value of the outputs.
+    ///
+    /// The net value always fits `i64`. A caller whose `V` cannot hold every `i64` should call
+    /// [`Self::try_value_balance`] instead.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the conversion of the net value to `V` fails.
     pub fn value_balance<V: TryFrom<i64>>(&self) -> V {
         self.try_value_balance()
-            .expect("we check this when mutating self.value_balance")
+            .expect("the caller chose a type that can hold the value balance")
     }
 
     /// Adds a Sapling note to be spent in this transaction.
     ///
-    /// Returns an error if the given Merkle path does not have the same anchor as the
-    /// paths for previous Sapling notes, and [`Error::AnchorDeferred`] if this builder's
-    /// anchor is deferred (use [`Self::add_spend_unwitnessed`]).
+    /// Returns [`Error::BundleTypeNotSatisfiable`] for a coinbase bundle, before any other check.
+    /// Returns [`Error::AnchorDeferred`] if this builder's anchor is deferred (use
+    /// [`Self::add_spend_unwitnessed`]), and [`Error::AnchorMismatch`] if the root that the given
+    /// Merkle path gives for the note is not the anchor of this builder. A note of the value zero
+    /// passes this check with any Merkle path.
+    ///
+    /// After these checks, returns [`Error::InvalidAmount`] if the net value of the spends and
+    /// outputs would no longer fit `i64`. A builder that returns an error is unchanged.
     pub fn add_spend(
         &mut self,
         fvk: FullViewingKey,
@@ -936,9 +953,13 @@ impl Builder {
     /// commits to, so the note must already be mined. The witness-to-anchor consistency
     /// check [`Self::add_spend`] performs is left to the point where both are installed.
     ///
+    /// Returns [`Error::BundleTypeNotSatisfiable`] for a coinbase bundle, before any other check.
     /// Returns [`Error::WitnessRequired`] if this builder's anchor is fixed (use
     /// [`Self::add_spend`]), and [`Error::PositionOutOfRange`] if `position` lies beyond
     /// the note commitment tree, as no witness could then be installed.
+    ///
+    /// After these checks, returns [`Error::InvalidAmount`] if the net value of the spends and
+    /// outputs would no longer fit `i64`. A builder that returns an error is unchanged.
     pub fn add_spend_unwitnessed(
         &mut self,
         fvk: FullViewingKey,
@@ -965,15 +986,19 @@ impl Builder {
 
     /// Adds `spend` to the bundle, if the value balance stays in range.
     fn push_spend(&mut self, spend: SpendInfo) -> Result<(), Error> {
-        self.value_balance = (self.value_balance + spend.value()).ok_or(Error::InvalidAmount)?;
-        self.try_value_balance::<i64>()?;
+        let value_balance = (self.value_balance + spend.value()).ok_or(Error::InvalidAmount)?;
+        i64::try_from(value_balance).map_err(|_| Error::InvalidAmount)?;
 
+        self.value_balance = value_balance;
         self.spends.push(spend);
 
         Ok(())
     }
 
     /// Adds a Sapling address to send funds to.
+    ///
+    /// Returns [`Error::InvalidAmount`] if the net value of the spends and outputs would no
+    /// longer fit `i64`. A builder that returns an error is unchanged.
     pub fn add_output(
         &mut self,
         ovk: Option<OutgoingViewingKey>,
@@ -983,9 +1008,10 @@ impl Builder {
     ) -> Result<(), Error> {
         let output = OutputInfo::new(ovk, to, value, memo);
 
-        self.value_balance = (self.value_balance - value).ok_or(Error::InvalidAddress)?;
-        self.try_value_balance::<i64>()?;
+        let value_balance = (self.value_balance - value).ok_or(Error::InvalidAddress)?;
+        i64::try_from(value_balance).map_err(|_| Error::InvalidAmount)?;
 
+        self.value_balance = value_balance;
         self.outputs.push(output);
 
         Ok(())
@@ -3474,6 +3500,238 @@ mod padding_tests {
             let result = builder.with_padding(padding);
 
             prop_assert_eq!(result.err(), Some(Error::BundleTypeNotSatisfiable));
+        }
+    }
+}
+
+#[cfg(test)]
+mod value_balance_tests {
+    use incrementalmerkletree::Position;
+    use proptest::prelude::*;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    use crate::{
+        note::testing::arb_positive_note, note_encryption::Zip212Enforcement, value::NoteValue,
+        zip32::testing::arb_extended_spending_key, Note,
+    };
+
+    use super::{
+        test_setup::{
+            add_outputs, add_unwitnessed_spends, anchor_of, arb_notes, arbitrary_witness,
+            deferred_builder, full_viewing_key, MAX_VALUE,
+        },
+        Builder, BundleType, Error,
+    };
+
+    #[cfg(feature = "circuit")]
+    use super::testing::prove_with_mocks;
+
+    /// The value balance of a bundle that spends `spent` and has an output like each of `paid`.
+    fn balance_of(spent: &[Note], paid: &[Note]) -> i64 {
+        let total = |notes: &[Note]| {
+            i64::try_from(notes.iter().map(|note| note.value().inner()).sum::<u64>()).unwrap()
+        };
+        total(spent) - total(paid)
+    }
+
+    /// The value of the largest output that a builder with the value balance `balance` accepts.
+    fn largest_output(balance: i64) -> u64 {
+        balance.abs_diff(i64::MIN)
+    }
+
+    /// The value of the largest spend that a builder with the value balance `balance` accepts.
+    fn largest_spend(balance: i64) -> u64 {
+        balance.abs_diff(i64::MAX)
+    }
+
+    /// A note like `note`, but worth `value`.
+    fn with_value(note: &Note, value: u64) -> Note {
+        Note::from_parts(note.recipient(), NoteValue::from_raw(value), *note.rseed())
+    }
+
+    proptest! {
+        /// A builder that refuses an output has the value balance and the outputs that it had
+        /// before, and accepts the largest output that fits.
+        #[test]
+        fn a_refused_output_leaves_the_builder_unchanged(
+            extsk in arb_extended_spending_key(),
+            spent in arb_notes(),
+            paid in arb_notes(),
+            refused in arb_positive_note(MAX_VALUE),
+        ) {
+            let mut builder = deferred_builder(BundleType::DEFAULT);
+            add_unwitnessed_spends(&mut builder, &full_viewing_key(&extsk), &spent);
+            add_outputs(&mut builder, &paid);
+            let exp_balance = balance_of(&spent, &paid);
+            let largest = largest_output(exp_balance);
+            let mut add_output = |value| {
+                let result =
+                    builder.add_output(None, refused.recipient(), NoteValue::from_raw(value), [0; 512]);
+                (result, builder.value_balance::<i64>(), builder.outputs().len())
+            };
+
+            let after_refusal = add_output(largest + 1);
+            let after_largest = add_output(largest);
+
+            prop_assert_eq!(
+                after_refusal,
+                (Err(Error::InvalidAmount), exp_balance, paid.len())
+            );
+            prop_assert_eq!(after_largest, (Ok(()), i64::MIN, paid.len() + 1));
+        }
+
+        /// A builder with a deferred anchor that refuses a spend has the value balance and the
+        /// spends that it had before, and accepts the largest spend that fits.
+        #[test]
+        fn a_refused_unwitnessed_spend_leaves_the_builder_unchanged(
+            extsk in arb_extended_spending_key(),
+            spent in arb_notes(),
+            paid in arb_notes(),
+            refused in arb_positive_note(MAX_VALUE),
+            position in any::<u32>().prop_map(|p| Position::from(u64::from(p))),
+        ) {
+            let fvk = full_viewing_key(&extsk);
+            let mut builder = deferred_builder(BundleType::DEFAULT);
+            add_unwitnessed_spends(&mut builder, &fvk, &spent);
+            add_outputs(&mut builder, &paid);
+            let exp_balance = balance_of(&spent, &paid);
+            let largest = largest_spend(exp_balance);
+            let mut add_spend = |value| {
+                let result =
+                    builder.add_spend_unwitnessed(fvk.clone(), with_value(&refused, value), position);
+                (result, builder.value_balance::<i64>(), builder.inputs().len())
+            };
+
+            let after_refusal = add_spend(largest + 1);
+            let after_largest = add_spend(largest);
+
+            prop_assert_eq!(
+                after_refusal,
+                (Err(Error::InvalidAmount), exp_balance, spent.len())
+            );
+            prop_assert_eq!(after_largest, (Ok(()), i64::MAX, spent.len() + 1));
+        }
+
+        /// A builder with a fixed anchor that refuses a spend has the value balance that it had
+        /// before, and no spend.
+        #[test]
+        fn a_refused_witnessed_spend_leaves_the_builder_unchanged(
+            extsk in arb_extended_spending_key(),
+            paid in arb_notes(),
+            refused in arb_positive_note(MAX_VALUE),
+            position in any::<u32>().prop_map(u64::from),
+        ) {
+            let exp_balance = balance_of(&[], &paid);
+            let refused = with_value(&refused, largest_spend(exp_balance) + 1);
+            let witness = arbitrary_witness(position);
+            let mut builder = Builder::new(
+                Zip212Enforcement::On,
+                BundleType::DEFAULT,
+                anchor_of(&refused, &witness),
+            );
+            add_outputs(&mut builder, &paid);
+
+            let result = builder.add_spend(full_viewing_key(&extsk), refused, witness);
+
+            prop_assert_eq!(result, Err(Error::InvalidAmount));
+            prop_assert_eq!(builder.value_balance::<i64>(), exp_balance);
+            prop_assert!(builder.inputs().is_empty());
+        }
+
+        /// A builder that refused a spend and an output builds a PCZT bundle of the spends and
+        /// outputs that it accepted, and the two agree on the value balance.
+        #[test]
+        fn a_pczt_bundle_can_be_built_after_a_refusal(
+            extsk in arb_extended_spending_key(),
+            spent in arb_notes(),
+            paid in arb_notes(),
+            refused in arb_positive_note(MAX_VALUE),
+            rng_seed in any::<[u8; 32]>(),
+        ) {
+            let fvk = full_viewing_key(&extsk);
+            let mut builder = deferred_builder(BundleType::DEFAULT);
+            add_unwitnessed_spends(&mut builder, &fvk, &spent);
+            add_outputs(&mut builder, &paid);
+            let exp_balance = balance_of(&spent, &paid);
+
+            let spend_result = builder.add_spend_unwitnessed(
+                fvk,
+                with_value(&refused, largest_spend(exp_balance) + 1),
+                Position::from(0),
+            );
+            let output_result = builder.add_output(
+                None,
+                refused.recipient(),
+                NoteValue::from_raw(largest_output(exp_balance) + 1),
+                [0; 512],
+            );
+            let builder_balance = builder.try_value_balance::<i64>();
+            let (bundle, _) = builder
+                .build_for_pczt(StdRng::from_seed(rng_seed))
+                .unwrap();
+
+            prop_assert_eq!(spend_result, Err(Error::InvalidAmount));
+            prop_assert_eq!(output_result, Err(Error::InvalidAmount));
+            prop_assert_eq!(builder_balance, Ok(exp_balance));
+            prop_assert_eq!(bundle.value_sum().to_raw(), i128::from(exp_balance));
+        }
+
+        /// A builder that refused an output builds a bundle in memory of the spend and outputs
+        /// that it accepted, and the two agree on the value balance.
+        #[cfg(feature = "circuit")]
+        #[test]
+        fn a_bundle_can_be_built_after_a_refusal(
+            extsk in arb_extended_spending_key(),
+            spent in arb_positive_note(MAX_VALUE),
+            paid in arb_notes(),
+            position in any::<u32>().prop_map(u64::from),
+            rng_seed in any::<[u8; 32]>(),
+        ) {
+            let witness = arbitrary_witness(position);
+            let mut builder = Builder::new(
+                Zip212Enforcement::On,
+                BundleType::DEFAULT,
+                anchor_of(&spent, &witness),
+            );
+            builder
+                .add_spend(full_viewing_key(&extsk), spent.clone(), witness)
+                .unwrap();
+            add_outputs(&mut builder, &paid);
+            let exp_balance = balance_of(core::slice::from_ref(&spent), &paid);
+
+            let result = builder.add_output(
+                None,
+                spent.recipient(),
+                NoteValue::from_raw(largest_output(exp_balance) + 1),
+                [0; 512],
+            );
+            let builder_balance = builder.try_value_balance::<i64>();
+            let bundle =
+                prove_with_mocks::<i64>(builder, &[extsk], &mut StdRng::from_seed(rng_seed));
+
+            prop_assert_eq!(result, Err(Error::InvalidAmount));
+            prop_assert_eq!(builder_balance, Ok(exp_balance));
+            prop_assert_eq!(*bundle.value_balance(), exp_balance);
+        }
+
+        /// A caller gets the value balance in a type that can hold it, and an error for a type
+        /// that cannot.
+        #[test]
+        fn a_value_balance_must_fit_the_type_of_the_caller(
+            excess in arb_positive_note(MAX_VALUE),
+        ) {
+            let mut builder = deferred_builder(BundleType::DEFAULT);
+            add_outputs(
+                &mut builder,
+                &[with_value(&excess, u64::from(i32::MIN.unsigned_abs()))],
+            );
+            let at_the_limit = builder.try_value_balance::<i32>();
+            add_outputs(&mut builder, core::slice::from_ref(&excess));
+            let exp_balance = i64::from(i32::MIN) - balance_of(core::slice::from_ref(&excess), &[]);
+
+            prop_assert_eq!(at_the_limit, Ok(i32::MIN));
+            prop_assert_eq!(builder.try_value_balance::<i32>(), Err(Error::InvalidAmount));
+            prop_assert_eq!(builder.try_value_balance::<i64>(), Ok(exp_balance));
         }
     }
 }
