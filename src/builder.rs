@@ -35,33 +35,38 @@ use crate::{
     ProofGenerationKey,
 };
 
-/// If there are any shielded inputs, always have at least two shielded outputs, padding
-/// with dummy outputs if necessary. See <https://github.com/zcash/zcash/issues/3615>.
+/// The minimum number of outputs of [`Padding::DEFAULT`]. See
+/// <https://github.com/zcash/zcash/issues/3615>.
 const MIN_SHIELDED_OUTPUTS: usize = 2;
 
 /// An enumeration of rules for Sapling bundle construction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BundleType {
-    /// A transactional bundle will be padded if necessary to contain at least 2 outputs,
-    /// irrespective of whether any genuine outputs are required. A builder also pads a
-    /// non-empty bundle to the minimums of `padding`.
+    /// A transactional bundle can have spends and outputs. A builder pads a non-empty
+    /// transactional bundle with dummies to the minimums of `padding`.
     Transactional {
         /// A flag that, when set to `true`, indicates that the resulting bundle should be
-        /// produced with the minimum required number of spends (1) and outputs (2 with
-        /// padding) to be usable on its own in a transaction, irrespective of whether any
-        /// spends or outputs have been requested. If no explicit spends or outputs have
-        /// been added, all of the spends and outputs in the resulting bundle will be
-        /// dummies.
+        /// produced irrespective of whether any spends or outputs have been requested. The
+        /// resulting bundle then has at least 1 spend, and at least the minimum numbers of
+        /// spends and of outputs of `padding`. If no explicit spends or outputs have been
+        /// added, all of the spends and outputs in the resulting bundle will be dummies.
         bundle_required: bool,
         /// The minimum numbers of spends and of outputs to which a builder pads the bundle
         /// with dummies, if the bundle is not empty.
         ///
-        /// These minimums apply on top of the minimum of 2 outputs, so they can only add
-        /// dummies.
+        /// An observer of the transaction can count the outputs. With [`Padding::DEFAULT`],
+        /// a non-empty bundle with zero, one or two genuine outputs has two outputs, so the
+        /// number of outputs does not tell the observer which of the three it is. With a
+        /// minimum number of outputs below 2, a non-empty bundle can have fewer than two
+        /// outputs, or none. An observer who sees fewer than two outputs learns that the
+        /// bundle has at most that many genuine outputs.
         ///
         /// The Prover proves a dummy spend against the anchor of the bundle, as it proves a
         /// genuine spend. A caller therefore needs an anchor that is valid on chain for
         /// every bundle that has a spend, even if the only spends are dummies.
+        ///
+        /// If `bundle_required` is `true` and the caller adds no spend, the bundle has the
+        /// minimum number of spends, and at least 1. Each of these spends is a dummy.
         padding: Padding,
     },
     /// A coinbase bundle is required to have no spends. No output padding is performed.
@@ -70,15 +75,23 @@ pub enum BundleType {
 
 impl BundleType {
     /// The default bundle type allows both spends and outputs, and does not require a
-    /// bundle to be produced if no spends or outputs have been added to the bundle.
+    /// bundle to be produced if no spends or outputs have been added to the bundle. A builder
+    /// pads a non-empty bundle of this type to at least two outputs.
     pub const DEFAULT: BundleType = BundleType::Transactional {
         bundle_required: false,
-        padding: Padding::NONE,
+        padding: Padding::DEFAULT,
     };
 
     /// Returns the number of logical spends that a builder will produce in constructing a bundle
     /// of this type, given the specified numbers of spends and outputs. The returned number
     /// includes dummy spends.
+    ///
+    /// - A transactional bundle is empty if `bundle_required` is `false` and both requested
+    ///   numbers are 0. The returned number is then 0.
+    /// - For any other transactional bundle, the returned number is the greatest of
+    ///   `requested_spends`, the minimum number of spends of `padding`, and 1 if
+    ///   `bundle_required` is `true`.
+    /// - For a coinbase bundle, the returned number is 0.
     ///
     /// Returns an error if the specified number of spends and outputs is incompatible with
     /// this bundle type.
@@ -114,6 +127,13 @@ impl BundleType {
     /// of this type, given the specified numbers of spends and outputs. The returned number
     /// includes dummy outputs.
     ///
+    /// - A transactional bundle is empty if `bundle_required` is `false` and both requested
+    ///   numbers are 0. The returned number is then 0.
+    /// - For any other transactional bundle, the returned number is the greater of
+    ///   `requested_outputs` and the minimum number of outputs of `padding`.
+    /// - For a coinbase bundle, the returned number is `requested_outputs`, because a builder
+    ///   never pads a coinbase bundle.
+    ///
     /// Returns an error if the specified number of spends and outputs is incompatible with
     /// this bundle type.
     pub fn num_outputs(
@@ -127,9 +147,7 @@ impl BundleType {
                 padding,
             } => Ok(
                 if *bundle_required || requested_spends > 0 || requested_outputs > 0 {
-                    requested_outputs
-                        .max(MIN_SHIELDED_OUTPUTS)
-                        .max(padding.min_outputs)
+                    requested_outputs.max(padding.min_outputs)
                 } else {
                     0
                 },
@@ -163,20 +181,46 @@ impl BundleType {
 /// The minimum numbers of spends and outputs that a [`Builder`] pads a non-empty transactional
 /// bundle to, with dummies.
 ///
-/// These minimums apply on top of the two outputs that [`BundleType::Transactional`] prescribes, so
-/// they can only add dummies. With the same minimums, transactions with different numbers of genuine
-/// spends and outputs can have the same shape.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// With the same minimums, transactions with different numbers of genuine spends and outputs can have
+/// the same shape.
+///
+/// An observer of the transaction can count the outputs. With [`Padding::DEFAULT`], a non-empty
+/// bundle with zero, one or two genuine outputs has two outputs, so the number of outputs does not
+/// tell the observer which of the three it is. With a minimum number of outputs below 2, a
+/// non-empty bundle can have fewer than two outputs, or none. An observer who sees fewer than two
+/// outputs learns that the bundle has at most that many genuine outputs.
+///
+/// If the bundle type requires a bundle ([`BundleType::Transactional::bundle_required`]) and the
+/// caller adds no spend, the bundle has the minimum number of spends, and at least 1. Each of these
+/// spends is a dummy. The bundle needs an anchor that is valid on chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Padding {
     min_spends: usize,
     min_outputs: usize,
 }
 
 impl Padding {
-    /// Only the two outputs that [`BundleType::Transactional`] prescribes.
-    pub const NONE: Padding = Padding::new(0, 0);
+    /// No minimum number of spends, and at least two outputs.
+    ///
+    /// With this padding, a non-empty bundle with zero, one or two genuine outputs has two outputs,
+    /// so the number of outputs does not tell an observer which of the three it is.
+    pub const DEFAULT: Padding = Padding::new(0, MIN_SHIELDED_OUTPUTS);
 
-    /// Pads to at least `min_spends` spends and `min_outputs` outputs.
+    /// Pads a non-empty transactional bundle to at least `min_spends` spends and `min_outputs`
+    /// outputs.
+    ///
+    /// If `min_outputs` is 0 and the caller adds no output, a non-empty bundle has spends and no
+    /// outputs.
+    ///
+    /// The minimum numbers of [`Padding::DEFAULT`] are 0 spends and 2 outputs. An observer of the
+    /// transaction can count the outputs. With a minimum of 2, a non-empty bundle with zero, one or
+    /// two genuine outputs has two outputs, so the number of outputs does not tell the observer
+    /// which of the three it is. An observer who sees fewer than two outputs learns that the bundle
+    /// has at most that many genuine outputs.
+    ///
+    /// If the bundle type requires a bundle ([`BundleType::Transactional::bundle_required`]) and
+    /// the caller adds no spend, the bundle has `min_spends` spends, and at least 1. Each of these
+    /// spends is a dummy. The bundle needs an anchor that is valid on chain.
     pub const fn new(min_spends: usize, min_outputs: usize) -> Self {
         Padding {
             min_spends,
@@ -192,6 +236,13 @@ impl Padding {
     /// The minimum number of outputs.
     pub const fn min_outputs(&self) -> usize {
         self.min_outputs
+    }
+}
+
+impl Default for Padding {
+    /// Returns [`Padding::DEFAULT`].
+    fn default() -> Self {
+        Padding::DEFAULT
     }
 }
 
@@ -767,6 +818,16 @@ impl Builder {
     /// Pads the bundle to the minimum numbers of spends and outputs of `padding`, which replaces
     /// the padding of the bundle type that the caller gave to [`Self::new`] or
     /// [`Self::new_with_anchor_deferred`].
+    ///
+    /// The bundle is empty if the caller adds no spends and no outputs, and the bundle type does not
+    /// require a bundle ([`BundleType::Transactional::bundle_required`]). Any other bundle has these
+    /// numbers of spends and outputs, dummies included:
+    ///
+    /// - The number of spends is the greatest of the number of spends that the caller adds, the
+    ///   minimum number of spends of `padding`, and 1 if the bundle type requires a bundle.
+    /// - The number of outputs is the greater of the number of outputs that the caller adds and the
+    ///   minimum number of outputs of `padding`. If both are 0, the bundle has spends and no
+    ///   outputs.
     ///
     /// The Prover proves a dummy spend against the anchor of the bundle, as it proves a genuine
     /// spend. A caller therefore needs an anchor that is valid on chain for every bundle that has a
@@ -2264,12 +2325,37 @@ mod deferred_anchor_tests {
     fn a_deferred_bundle_keeps_its_padding_spend_witness() {
         let builder = deferred_builder(BundleType::Transactional {
             bundle_required: true,
-            padding: Padding::NONE,
+            padding: Padding::DEFAULT,
         });
         let (bundle, _) = builder.build_for_pczt(StdRng::seed_from_u64(1)).unwrap();
         assert!(bundle.anchor_deferred());
         assert_eq!(bundle.spends().len(), 1);
         assert!(bundle.spends()[0].witness().is_some());
+    }
+
+    /// A deferred bundle has its one genuine spend and no outputs if the padding has no
+    /// minimum number of outputs.
+    #[test]
+    fn a_deferred_bundle_can_have_a_spend_and_no_outputs() {
+        let exp_counts = (1, 0);
+        let bundle_type = BundleType::Transactional {
+            bundle_required: false,
+            padding: Padding::new(0, 0),
+        };
+        let mut builder = deferred_builder(bundle_type);
+        builder
+            .add_spend_unwitnessed(viewing_key(), spent_note(), Position::from(POSITION))
+            .unwrap();
+
+        let type_counts = (bundle_type.num_spends(1, 0), bundle_type.num_outputs(1, 0));
+        let builder_counts = builder.bundle_counts();
+        let (bundle, _) = builder.build_for_pczt(StdRng::seed_from_u64(1)).unwrap();
+
+        assert_eq!(type_counts, (Ok(exp_counts.0), Ok(exp_counts.1)));
+        assert_eq!(builder_counts, Ok(exp_counts));
+        assert_eq!((bundle.spends().len(), bundle.outputs().len()), exp_counts);
+        assert!(bundle.spends()[0].witness().is_none());
+        assert!(bundle.anchor_deferred());
     }
 
     /// Parsing a bundle without an anchor keeps it deferred, so a serialization round trip
@@ -2603,12 +2689,15 @@ mod padding_tests {
         crate::{
             bundle::{Authorized, Bundle},
             circuit::{Output, OutputParameters, Spend, SpendParameters},
+            prover::mock::{MockOutputProver, MockSpendProver},
             testing::{arb_anchor, arb_node},
             zip32::ExtendedSpendingKey,
-            BatchValidator, MerklePath, Rseed, NOTE_COMMITMENT_TREE_DEPTH,
+            BatchValidator, CommitmentTree, IncrementalWitness, MerklePath, Node, Rseed,
+            SaplingVerificationContext, NOTE_COMMITMENT_TREE_DEPTH,
         },
         bls12_381::Bls12,
-        groth16::generate_random_parameters,
+        groth16::{generate_random_parameters, Proof},
+        std::sync::OnceLock,
     };
 
     /// More than the most spends or outputs that these tests add or pad to.
@@ -2618,13 +2707,49 @@ mod padding_tests {
     /// overflows.
     const MAX_VALUE: u64 = 21_000_000 * 100_000_000;
 
+    /// The message that every signature in the tests with real proofs signs.
+    #[cfg(feature = "circuit")]
+    const SIGHASH: [u8; 32] = [1; 32];
+
+    /// A padding whose minimum number of outputs can be below, at or above that of
+    /// [`Padding::DEFAULT`].
     fn arb_padding() -> impl Strategy<Value = Padding> {
         (0..COUNT_LIMIT, 0..COUNT_LIMIT)
             .prop_map(|(min_spends, min_outputs)| Padding::new(min_spends, min_outputs))
     }
 
+    /// The counts of spends and of outputs, in that order, that a transactional bundle has if a
+    /// caller adds `spends` spends and `outputs` outputs.
+    fn transactional_counts(
+        bundle_required: bool,
+        padding: Padding,
+        spends: usize,
+        outputs: usize,
+    ) -> (usize, usize) {
+        match (bundle_required, spends, outputs) {
+            (false, 0, 0) => (0, 0),
+            (true, 0, _) => (
+                padding.min_spends().max(1),
+                padding.min_outputs().max(outputs),
+            ),
+            _ => (
+                padding.min_spends().max(spends),
+                padding.min_outputs().max(outputs),
+            ),
+        }
+    }
+
     fn arb_notes() -> impl Strategy<Value = Vec<Note>> {
         vec(arb_positive_note(MAX_VALUE), 0..COUNT_LIMIT)
+    }
+
+    /// Adds a spend of each of `notes` with `fvk` to a builder whose anchor is deferred.
+    fn add_unwitnessed_spends(builder: &mut Builder, fvk: &FullViewingKey, notes: &[Note]) {
+        for (position, note) in (0u64..).zip(notes) {
+            builder
+                .add_spend_unwitnessed(fvk.clone(), note.clone(), Position::from(position))
+                .unwrap();
+        }
     }
 
     /// Adds a spend with `fvk` of a zero-valued note like each of `notes` to a builder whose anchor
@@ -2648,9 +2773,15 @@ mod padding_tests {
     }
 
     /// Parameters for both circuits. They do not come from the trusted setup, so their proofs are
-    /// only valid in these tests.
+    /// only valid in these tests. The tests share them, because it takes long to generate them.
     #[cfg(feature = "circuit")]
-    fn test_parameters(rng: &mut StdRng) -> (SpendParameters, OutputParameters) {
+    fn test_parameters() -> &'static (SpendParameters, OutputParameters) {
+        static PARAMETERS: OnceLock<(SpendParameters, OutputParameters)> = OnceLock::new();
+        PARAMETERS.get_or_init(|| generate_test_parameters(&mut StdRng::seed_from_u64(0)))
+    }
+
+    #[cfg(feature = "circuit")]
+    fn generate_test_parameters(rng: &mut StdRng) -> (SpendParameters, OutputParameters) {
         let spend = Spend {
             value_commitment_opening: None,
             proof_generation_key: None,
@@ -2681,10 +2812,9 @@ mod padding_tests {
     fn a_padded_bundle_verifies_against_its_anchor() {
         const SPENDS: usize = 2;
         const OUTPUTS: usize = 2;
-        const SIGHASH: [u8; 32] = [1; 32];
 
         let mut rng = StdRng::seed_from_u64(0);
-        let (spend_params, output_params) = test_parameters(&mut rng);
+        let (spend_params, output_params) = test_parameters();
         let extsk = ExtendedSpendingKey::master(&[7; 32]).unwrap();
         let ask = extsk.expsk().ask().clone();
         let (_, recipient) = extsk.default_address();
@@ -2704,7 +2834,7 @@ mod padding_tests {
             .unwrap()
             .unwrap();
         let bundle = unproven
-            .create_proofs(&spend_params, &output_params, &mut rng, ())
+            .create_proofs(spend_params, output_params, &mut rng, ())
             .apply_signatures(&mut rng, SIGHASH, &[ask])
             .unwrap();
         // A transaction from v5 on encodes one anchor, and not the anchor of each spend, so this
@@ -2729,9 +2859,415 @@ mod padding_tests {
         ));
     }
 
+    /// A bundle without genuine outputs, and with a padding that has no minimum number of outputs.
+    #[cfg(feature = "circuit")]
+    struct NoOutputsCase {
+        /// The values of the notes that the bundle spends.
+        spent: &'static [u64],
+        bundle_required: bool,
+        min_spends: usize,
+        /// The number of spends of the bundle, dummies included.
+        exp_spends: usize,
+    }
+
+    #[cfg(feature = "circuit")]
+    const NO_OUTPUTS_CASES: [NoOutputsCase; 5] = [
+        NoOutputsCase {
+            spent: &[5_000],
+            bundle_required: false,
+            min_spends: 0,
+            exp_spends: 1,
+        },
+        NoOutputsCase {
+            spent: &[5_000, 70_000],
+            bundle_required: false,
+            min_spends: 0,
+            exp_spends: 2,
+        },
+        NoOutputsCase {
+            spent: &[5_000, 70_000, 900_000],
+            bundle_required: false,
+            min_spends: 0,
+            exp_spends: 3,
+        },
+        // The minimum number of spends still adds dummy spends.
+        NoOutputsCase {
+            spent: &[5_000],
+            bundle_required: false,
+            min_spends: 3,
+            exp_spends: 3,
+        },
+        // A required bundle without genuine spends has one dummy spend.
+        NoOutputsCase {
+            spent: &[],
+            bundle_required: true,
+            min_spends: 0,
+            exp_spends: 1,
+        },
+    ];
+
+    #[cfg(feature = "circuit")]
+    impl NoOutputsCase {
+        /// The value of the spent notes, all of which leaves the Sapling pool.
+        fn exp_value_balance(&self) -> i64 {
+            i64::try_from(self.spent.iter().sum::<u64>()).unwrap()
+        }
+
+        /// A builder with one spend by `extsk` for each spent note, and the anchor that all of the
+        /// spends share. The note commitment tree also has a note that the bundle does not spend,
+        /// so the anchor is never that of an empty tree.
+        fn builder(&self, extsk: &ExtendedSpendingKey) -> (Builder, Anchor) {
+            let (_, recipient) = extsk.default_address();
+            let unspent = Note::from_parts(
+                recipient,
+                NoteValue::from_raw(1),
+                Rseed::AfterZip212([u8::MAX; 32]),
+            );
+            let mut tree = CommitmentTree::empty();
+            tree.append(Node::from_cmu(&unspent.cmu())).unwrap();
+            let mut spends: Vec<(Note, IncrementalWitness)> = vec![];
+            for (seed, value) in (0u8..).zip(self.spent) {
+                let rseed = Rseed::AfterZip212([seed; 32]);
+                let note = Note::from_parts(recipient, NoteValue::from_raw(*value), rseed);
+                let leaf = Node::from_cmu(&note.cmu());
+                for (_, witness) in &mut spends {
+                    witness.append(leaf).unwrap();
+                }
+                tree.append(leaf).unwrap();
+                spends.push((note, IncrementalWitness::from_tree(tree.clone()).unwrap()));
+            }
+
+            let anchor = Anchor::from(tree.root());
+            assert_ne!(anchor, Anchor::empty_tree());
+            let bundle_type = BundleType::Transactional {
+                bundle_required: self.bundle_required,
+                padding: Padding::new(self.min_spends, 0),
+            };
+            let mut builder = Builder::new(Zip212Enforcement::On, bundle_type, anchor);
+            for (note, witness) in spends {
+                builder
+                    .add_spend(full_viewing_key(extsk), note, witness.path().unwrap())
+                    .unwrap();
+            }
+            (builder, anchor)
+        }
+
+        /// Checks the contents of `bundle`, its proofs, its spend authorization signatures and its
+        /// binding signature.
+        fn check(
+            &self,
+            bundle: Bundle<Authorized, i64>,
+            anchor: Anchor,
+            params: &(SpendParameters, OutputParameters),
+            rng: &mut StdRng,
+        ) {
+            assert_eq!(bundle.shielded_spends().len(), self.exp_spends);
+            assert!(bundle.shielded_outputs().is_empty());
+            assert_eq!(*bundle.value_balance(), self.exp_value_balance());
+            for spend in bundle.shielded_spends() {
+                assert_eq!(*spend.anchor(), anchor.inner());
+            }
+
+            // The binding signature commits to the value balance.
+            let altered = Bundle::from_parts(
+                bundle.shielded_spends().to_vec(),
+                vec![],
+                bundle.value_balance() + 1,
+                *bundle.authorization(),
+            )
+            .unwrap();
+            assert!(!verifies_alone(&altered, params));
+            assert!(!verifies_in_batch(altered, params, rng));
+
+            assert!(verifies_alone(&bundle, params));
+            assert!(verifies_in_batch(bundle, params, rng));
+        }
+    }
+
+    /// Whether a [`SaplingVerificationContext`] accepts a bundle without outputs.
+    #[cfg(feature = "circuit")]
+    fn verifies_alone(
+        bundle: &Bundle<Authorized, i64>,
+        (spend_params, _): &(SpendParameters, OutputParameters),
+    ) -> bool {
+        let verifying_key = spend_params.prepared_verifying_key();
+        let mut context = SaplingVerificationContext::new();
+        bundle.shielded_spends().iter().all(|spend| {
+            context.check_spend(
+                spend.cv(),
+                *spend.anchor(),
+                &spend.nullifier().0,
+                *spend.rk(),
+                &SIGHASH,
+                *spend.spend_auth_sig(),
+                Proof::read(&spend.zkproof()[..]).unwrap(),
+                &verifying_key,
+            )
+        }) && context.final_check(
+            *bundle.value_balance(),
+            &SIGHASH,
+            bundle.authorization().binding_sig,
+        )
+    }
+
+    /// Whether a [`BatchValidator`] accepts a batch of only `bundle`.
+    #[cfg(feature = "circuit")]
+    fn verifies_in_batch(
+        bundle: Bundle<Authorized, i64>,
+        (spend_params, output_params): &(SpendParameters, OutputParameters),
+        rng: &mut StdRng,
+    ) -> bool {
+        let mut validator = BatchValidator::new();
+        validator.check_bundle(bundle, SIGHASH)
+            && validator.validate(
+                &spend_params.verifying_key(),
+                &output_params.verifying_key(),
+                rng,
+            )
+    }
+
+    /// A bundle without outputs that is proved and signed in memory verifies, and its value balance
+    /// is the value of its genuine spends.
+    #[cfg(feature = "circuit")]
+    #[test]
+    fn a_bundle_without_outputs_verifies() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let params = test_parameters();
+        let extsk = ExtendedSpendingKey::master(&[7; 32]).unwrap();
+        let ask = extsk.expsk().ask().clone();
+        for case in NO_OUTPUTS_CASES {
+            let (builder, anchor) = case.builder(&extsk);
+            assert_eq!(builder.bundle_counts(), Ok((case.exp_spends, 0)));
+
+            let (unproven, _) = builder
+                .build::<SpendParameters, OutputParameters, _, i64>(
+                    core::slice::from_ref(&extsk),
+                    &mut rng,
+                )
+                .unwrap()
+                .unwrap();
+            let bundle = unproven
+                .create_proofs(&params.0, &params.1, &mut rng, ())
+                .apply_signatures(&mut rng, SIGHASH, core::slice::from_ref(&ask))
+                .unwrap();
+
+            case.check(bundle, anchor, params, &mut rng);
+        }
+    }
+
+    /// A PCZT bundle without outputs can be parsed, finalized, updated, proved, signed and
+    /// extracted, and the extracted bundle verifies.
+    #[cfg(feature = "circuit")]
+    #[test]
+    fn a_pczt_bundle_without_outputs_verifies() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let params = test_parameters();
+        let extsk = ExtendedSpendingKey::master(&[7; 32]).unwrap();
+        for case in NO_OUTPUTS_CASES {
+            let (builder, anchor) = case.builder(&extsk);
+            assert_eq!(builder.bundle_counts(), Ok((case.exp_spends, 0)));
+
+            let (constructed, meta) = builder.build_for_pczt(&mut rng).unwrap();
+            assert_eq!(constructed.anchor(), &anchor);
+            assert!(!constructed.anchor_deferred());
+            let genuine = (0..case.spent.len())
+                .map(|i| meta.spend_index(i).unwrap())
+                .collect::<Vec<_>>();
+            let mut pczt = crate::pczt::Bundle::parse(
+                constructed.spends,
+                constructed.outputs,
+                constructed.value_sum.to_raw(),
+                Some(constructed.anchor.to_bytes()),
+                None,
+            )
+            .unwrap();
+            let effects = pczt.extract_effects::<i64>().unwrap().unwrap();
+            assert_eq!(effects.shielded_spends().len(), case.exp_spends);
+            assert!(effects.shielded_outputs().is_empty());
+            assert_eq!(*effects.value_balance(), case.exp_value_balance());
+
+            pczt.finalize_io(SIGHASH, &mut rng).unwrap();
+            pczt.update_with(|mut updater| {
+                genuine.iter().try_for_each(|index| {
+                    updater.update_spend_with(*index, |mut spend| {
+                        spend.set_proof_generation_key(extsk.expsk().proof_generation_key())
+                    })
+                })
+            })
+            .unwrap();
+            pczt.create_proofs(&params.0, &params.1, &mut rng).unwrap();
+            for index in genuine {
+                pczt.spends_mut()[index]
+                    .sign(SIGHASH, extsk.expsk().ask(), &mut rng)
+                    .unwrap();
+            }
+            let bundle = pczt
+                .extract::<i64>()
+                .unwrap()
+                .unwrap()
+                .apply_binding_signature(SIGHASH, &mut rng)
+                .unwrap();
+
+            case.check(bundle, anchor, params, &mut rng);
+        }
+    }
+
+    /// The default padding prescribes no spends and two outputs.
+    #[test]
+    fn the_default_padding_has_two_outputs() {
+        let exp_padding = Padding::new(0, 2);
+
+        assert_eq!(Padding::DEFAULT, exp_padding);
+        assert_eq!(Padding::default(), exp_padding);
+        assert_eq!(
+            BundleType::DEFAULT,
+            BundleType::Transactional {
+                bundle_required: false,
+                padding: exp_padding,
+            }
+        );
+    }
+
     proptest! {
-        /// Padding only adds dummies: a bundle has at least the padded counts and at least the
-        /// counts it has without padding, no more than either requires, and none if it is empty.
+        /// A non-empty transactional bundle has the requested spends and outputs, or the minimums
+        /// of its padding where those are greater. A required bundle has at least one spend.
+        #[test]
+        fn a_transactional_bundle_type_has_the_minimums_of_its_padding(
+            bundle_required in any::<bool>(),
+            padding in arb_padding(),
+            spends in 0..COUNT_LIMIT,
+            outputs in 0..COUNT_LIMIT,
+        ) {
+            let bundle_type = BundleType::Transactional { bundle_required, padding };
+            let (exp_spends, exp_outputs) =
+                transactional_counts(bundle_required, padding, spends, outputs);
+
+            prop_assert_eq!(bundle_type.num_spends(spends, outputs), Ok(exp_spends));
+            prop_assert_eq!(bundle_type.num_outputs(spends, outputs), Ok(exp_outputs));
+        }
+
+        /// A coinbase bundle has its genuine outputs and no spends.
+        #[test]
+        fn a_coinbase_bundle_is_not_padded(
+            spends in 1..COUNT_LIMIT,
+            paid in arb_notes(),
+            rng_seed in any::<[u8; 32]>(),
+        ) {
+            let outputs = paid.len();
+            let exp_counts = (0, outputs);
+            let mut builder = deferred_builder(BundleType::Coinbase);
+            add_outputs(&mut builder, &paid);
+
+            let builder_counts = builder.bundle_counts();
+            let (pczt, _) = builder
+                .build_for_pczt(StdRng::from_seed(rng_seed))
+                .unwrap();
+
+            prop_assert_eq!(BundleType::Coinbase.num_spends(0, outputs), Ok(exp_counts.0));
+            prop_assert_eq!(BundleType::Coinbase.num_outputs(0, outputs), Ok(exp_counts.1));
+            prop_assert!(BundleType::Coinbase.num_spends(spends, outputs).is_err());
+            prop_assert!(BundleType::Coinbase.num_outputs(spends, outputs).is_err());
+            prop_assert_eq!(builder_counts, Ok(exp_counts));
+            prop_assert_eq!((pczt.spends().len(), pczt.outputs().len()), exp_counts);
+        }
+
+        /// The counts that a caller computes before the build are those of the built bundle, for a
+        /// PCZT whose anchor is deferred.
+        #[test]
+        fn a_built_deferred_bundle_has_the_computed_counts(
+            extsk in arb_extended_spending_key(),
+            spent in arb_notes(),
+            paid in arb_notes(),
+            bundle_required in any::<bool>(),
+            padding in arb_padding(),
+            rng_seed in any::<[u8; 32]>(),
+        ) {
+            let exp_counts =
+                transactional_counts(bundle_required, padding, spent.len(), paid.len());
+            let mut builder =
+                deferred_builder(BundleType::Transactional { bundle_required, padding });
+            add_unwitnessed_spends(&mut builder, &full_viewing_key(&extsk), &spent);
+            add_outputs(&mut builder, &paid);
+
+            let builder_counts = builder.bundle_counts();
+            let (pczt, _) = builder
+                .build_for_pczt(StdRng::from_seed(rng_seed))
+                .unwrap();
+
+            prop_assert_eq!(builder_counts, Ok(exp_counts));
+            prop_assert_eq!((pczt.spends().len(), pczt.outputs().len()), exp_counts);
+        }
+
+        /// The counts that a caller computes before the build are those of the built bundle, for a
+        /// bundle that is built in memory and for a PCZT, both with a fixed anchor.
+        #[cfg(feature = "circuit")]
+        #[test]
+        fn a_built_bundle_has_the_computed_counts(
+            extsk in arb_extended_spending_key(),
+            spent in arb_notes(),
+            paid in arb_notes(),
+            bundle_required in any::<bool>(),
+            padding in arb_padding(),
+            rng_seed in any::<[u8; 32]>(),
+        ) {
+            let exp_counts =
+                transactional_counts(bundle_required, padding, spent.len(), paid.len());
+            let bundle_type = BundleType::Transactional { bundle_required, padding };
+            let new_builder = || {
+                let mut builder =
+                    Builder::new(Zip212Enforcement::On, bundle_type, Anchor::empty_tree());
+                add_zero_valued_spends(&mut builder, &full_viewing_key(&extsk), &spent);
+                add_outputs(&mut builder, &paid);
+                builder
+            };
+
+            let builder_counts = new_builder().bundle_counts();
+            let (pczt, _) = new_builder()
+                .build_for_pczt(StdRng::from_seed(rng_seed))
+                .unwrap();
+            let built = new_builder()
+                .build::<MockSpendProver, MockOutputProver, _, i64>(
+                    core::slice::from_ref(&extsk),
+                    StdRng::from_seed(rng_seed),
+                )
+                .unwrap();
+
+            prop_assert_eq!(builder_counts, Ok(exp_counts));
+            prop_assert_eq!((pczt.spends().len(), pczt.outputs().len()), exp_counts);
+            prop_assert_eq!(built.is_none(), exp_counts == (0, 0));
+            if let Some((bundle, _)) = built {
+                prop_assert_eq!(
+                    (bundle.shielded_spends().len(), bundle.shielded_outputs().len()),
+                    exp_counts
+                );
+            }
+        }
+
+        /// A builder that has no spends and no outputs, and that need not build a bundle, builds
+        /// none, whatever the padding.
+        #[cfg(feature = "circuit")]
+        #[test]
+        fn a_bundle_that_is_not_required_stays_empty(
+            padding in arb_padding(),
+            rng_seed in any::<[u8; 32]>(),
+        ) {
+            let bundle_type = BundleType::Transactional { bundle_required: false, padding };
+            let builder = Builder::new(Zip212Enforcement::On, bundle_type, Anchor::empty_tree());
+
+            let counts = builder.bundle_counts();
+            let built = builder
+                .build::<MockSpendProver, MockOutputProver, _, i64>(
+                    &[],
+                    StdRng::from_seed(rng_seed),
+                )
+                .unwrap();
+
+            prop_assert_eq!(counts, Ok((0, 0)));
+            prop_assert!(built.is_none());
+        }
+
+        /// Padding only adds dummies: a bundle keeps its genuine spends and outputs, has no more
+        /// dummies than the minimums of the padding require, and none if it is empty.
         #[test]
         fn a_bundle_is_padded_to_the_minimum_counts(
             extsk in arb_extended_spending_key(),
@@ -2740,23 +3276,11 @@ mod padding_tests {
             padding in arb_padding(),
             rng_seed in any::<[u8; 32]>(),
         ) {
-            let fvk = full_viewing_key(&extsk);
+            let exp_counts =
+                transactional_counts(false, padding, exp_spent.len(), exp_paid.len());
             let mut builder = deferred_builder(BundleType::DEFAULT);
-            for (position, note) in (0u64..).zip(&exp_spent) {
-                builder
-                    .add_spend_unwitnessed(fvk.clone(), note.clone(), Position::from(position))
-                    .unwrap();
-            }
+            add_unwitnessed_spends(&mut builder, &full_viewing_key(&extsk), &exp_spent);
             add_outputs(&mut builder, &exp_paid);
-            let (unpadded_spends, unpadded_outputs) = builder.bundle_counts().unwrap();
-            let exp_counts = if exp_spent.is_empty() && exp_paid.is_empty() {
-                (0, 0)
-            } else {
-                (
-                    unpadded_spends.max(padding.min_spends()),
-                    unpadded_outputs.max(padding.min_outputs()),
-                )
-            };
 
             let builder = builder.with_padding(padding).unwrap();
             let counts = builder.bundle_counts().unwrap();
