@@ -750,7 +750,7 @@ impl Builder {
     ///
     /// A dummy spend is proved against the anchor of the bundle, as a genuine one is. If
     /// `padding` requires spends, the anchor must therefore be valid on chain even for a bundle
-    /// with no genuine spend: [`Anchor::empty_tree`] is not.
+    /// with no genuine spend.
     ///
     /// Returns [`Error::BundleTypeNotSatisfiable`] for a coinbase bundle, which is never padded.
     pub fn with_padding(mut self, padding: Padding) -> Result<Self, Error> {
