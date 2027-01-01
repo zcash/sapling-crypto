@@ -7,6 +7,28 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+- `sapling_crypto::builder::Padding::DEFAULT`
+
+### Changed
+- `sapling_crypto::builder::BundleType::Transactional` has a new `padding` field.
+- `sapling_crypto::builder::BundleType::num_spends` has a new `requested_outputs`
+  argument.
+- `sapling_crypto::builder::BundleType::{num_spends, num_outputs}` now include the
+  minimums of the `padding` field.
+- `sapling_crypto::builder::Padding::new`: `min_outputs` is now the minimum number of
+  outputs of a non-empty transactional bundle. If `min_outputs` and the number of outputs
+  that the caller adds are both below 2, the bundle has the greater of the two. It had two
+  outputs before.
+- `sapling_crypto::builder::Padding::default` now returns `Padding::DEFAULT`, whose
+  minimum number of outputs is 2.
+- `sapling_crypto::builder::Padding::new` takes its two minimums as `u8`, and
+  `sapling_crypto::builder::Padding::{min_spends, min_outputs}` return `u8`.
+
+### Removed
+- `sapling_crypto::builder::Padding::NONE`. Use `Padding::DEFAULT` for a bundle with at
+  least two outputs.
+
 ## [0.10.1] - 2026-12-23
 
 ### Added
