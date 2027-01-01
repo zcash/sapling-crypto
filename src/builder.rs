@@ -37,7 +37,7 @@ use crate::{
 
 /// The minimum number of outputs of [`Padding::DEFAULT`]. See
 /// <https://github.com/zcash/zcash/issues/3615>.
-const MIN_SHIELDED_OUTPUTS: usize = 2;
+const MIN_SHIELDED_OUTPUTS: u8 = 2;
 
 /// An enumeration of rules for Sapling bundle construction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,7 +107,7 @@ impl BundleType {
             } => Ok(
                 if *bundle_required || requested_spends > 0 || requested_outputs > 0 {
                     requested_spends
-                        .max(padding.min_spends)
+                        .max(usize::from(padding.min_spends))
                         .max(usize::from(*bundle_required))
                 } else {
                     0
@@ -147,7 +147,7 @@ impl BundleType {
                 padding,
             } => Ok(
                 if *bundle_required || requested_spends > 0 || requested_outputs > 0 {
-                    requested_outputs.max(padding.min_outputs)
+                    requested_outputs.max(usize::from(padding.min_outputs))
                 } else {
                     0
                 },
@@ -193,10 +193,14 @@ impl BundleType {
 /// If the bundle type requires a bundle ([`BundleType::Transactional::bundle_required`]) and the
 /// caller adds no spend, the bundle has the minimum number of spends, and at least 1. Each of these
 /// spends is a dummy. The bundle needs an anchor that is valid on chain.
+///
+/// Each minimum is at most 255. A builder therefore creates at most 255 dummy spends and at most 255
+/// dummy outputs, and a caller that computes a fee adds at most these numbers to the numbers of
+/// genuine spends and outputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Padding {
-    min_spends: usize,
-    min_outputs: usize,
+    min_spends: u8,
+    min_outputs: u8,
 }
 
 impl Padding {
@@ -221,7 +225,11 @@ impl Padding {
     /// If the bundle type requires a bundle ([`BundleType::Transactional::bundle_required`]) and
     /// the caller adds no spend, the bundle has `min_spends` spends, and at least 1. Each of these
     /// spends is a dummy. The bundle needs an anchor that is valid on chain.
-    pub const fn new(min_spends: usize, min_outputs: usize) -> Self {
+    ///
+    /// Each minimum is at most 255. A builder therefore creates at most 255 dummy spends and at most
+    /// 255 dummy outputs, and a caller that computes a fee adds at most these numbers to the numbers
+    /// of genuine spends and outputs.
+    pub const fn new(min_spends: u8, min_outputs: u8) -> Self {
         Padding {
             min_spends,
             min_outputs,
@@ -229,12 +237,12 @@ impl Padding {
     }
 
     /// The minimum number of spends.
-    pub const fn min_spends(&self) -> usize {
+    pub const fn min_spends(&self) -> u8 {
         self.min_spends
     }
 
     /// The minimum number of outputs.
-    pub const fn min_outputs(&self) -> usize {
+    pub const fn min_outputs(&self) -> u8 {
         self.min_outputs
     }
 }
@@ -2714,7 +2722,8 @@ mod padding_tests {
     /// A padding whose minimum number of outputs can be below, at or above that of
     /// [`Padding::DEFAULT`].
     fn arb_padding() -> impl Strategy<Value = Padding> {
-        (0..COUNT_LIMIT, 0..COUNT_LIMIT)
+        let arb_minimum = || (0..COUNT_LIMIT).prop_map(|minimum| u8::try_from(minimum).unwrap());
+        (arb_minimum(), arb_minimum())
             .prop_map(|(min_spends, min_outputs)| Padding::new(min_spends, min_outputs))
     }
 
@@ -2726,16 +2735,12 @@ mod padding_tests {
         spends: usize,
         outputs: usize,
     ) -> (usize, usize) {
+        let min_spends = usize::from(padding.min_spends());
+        let min_outputs = usize::from(padding.min_outputs());
         match (bundle_required, spends, outputs) {
             (false, 0, 0) => (0, 0),
-            (true, 0, _) => (
-                padding.min_spends().max(1),
-                padding.min_outputs().max(outputs),
-            ),
-            _ => (
-                padding.min_spends().max(spends),
-                padding.min_outputs().max(outputs),
-            ),
+            (true, 0, _) => (min_spends.max(1), min_outputs.max(outputs)),
+            _ => (min_spends.max(spends), min_outputs.max(outputs)),
         }
     }
 
@@ -2810,8 +2815,8 @@ mod padding_tests {
     #[cfg(feature = "circuit")]
     #[test]
     fn a_padded_bundle_verifies_against_its_anchor() {
-        const SPENDS: usize = 2;
-        const OUTPUTS: usize = 2;
+        const SPENDS: u8 = 2;
+        const OUTPUTS: u8 = 2;
 
         let mut rng = StdRng::seed_from_u64(0);
         let (spend_params, output_params) = test_parameters();
@@ -2848,8 +2853,8 @@ mod padding_tests {
             |_, authorization| authorization,
         );
 
-        assert_eq!(received.shielded_spends().len(), SPENDS);
-        assert_eq!(received.shielded_outputs().len(), OUTPUTS);
+        assert_eq!(received.shielded_spends().len(), usize::from(SPENDS));
+        assert_eq!(received.shielded_outputs().len(), usize::from(OUTPUTS));
         let mut validator = BatchValidator::new();
         assert!(validator.check_bundle(received, SIGHASH));
         assert!(validator.validate(
@@ -2865,7 +2870,7 @@ mod padding_tests {
         /// The values of the notes that the bundle spends.
         spent: &'static [u64],
         bundle_required: bool,
-        min_spends: usize,
+        min_spends: u8,
         /// The number of spends of the bundle, dummies included.
         exp_spends: usize,
     }
@@ -3126,6 +3131,28 @@ mod padding_tests {
                 padding: exp_padding,
             }
         );
+    }
+
+    /// A non-empty transactional bundle type with the largest minimums has 255 spends and 255
+    /// outputs, or more if the caller requests more. An empty bundle still has none.
+    #[test]
+    fn the_largest_minimums_follow_the_rule_of_the_counts() {
+        let counts = |bundle_required, spends, outputs| {
+            let bundle_type = BundleType::Transactional {
+                bundle_required,
+                padding: Padding::new(u8::MAX, u8::MAX),
+            };
+            (
+                bundle_type.num_spends(spends, outputs),
+                bundle_type.num_outputs(spends, outputs),
+            )
+        };
+
+        assert_eq!(counts(false, 0, 0), (Ok(0), Ok(0)));
+        assert_eq!(counts(true, 0, 0), (Ok(255), Ok(255)));
+        assert_eq!(counts(false, 1, 0), (Ok(255), Ok(255)));
+        assert_eq!(counts(false, 0, 1), (Ok(255), Ok(255)));
+        assert_eq!(counts(false, 256, 257), (Ok(256), Ok(257)));
     }
 
     proptest! {

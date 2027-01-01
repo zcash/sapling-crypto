@@ -22,6 +22,8 @@ and this library adheres to Rust's notion of
   outputs before.
 - `sapling_crypto::builder::Padding::default` now returns `Padding::DEFAULT`, whose
   minimum number of outputs is 2.
+- `sapling_crypto::builder::Padding::new` takes its two minimums as `u8`, and
+  `sapling_crypto::builder::Padding::{min_spends, min_outputs}` return `u8`.
 
 ### Removed
 - `sapling_crypto::builder::Padding::NONE`. Use `Padding::DEFAULT` for a bundle with at
